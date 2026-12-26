@@ -8,7 +8,7 @@ struct TerminalState {
     var measure = Measure.allocated
     var cursor = 0
     var scroll = 0
-    var picked: Int?   // Clicked in the chart, at any depth.
+    var picked: Int?   // A file clicked in the chart, at any depth.
 
     var ids: [Int] { tree.items[navigation.current].order(measure) }
     var selected: Int? { ids.indices.contains(cursor) ? ids[cursor] : nil }
@@ -17,15 +17,18 @@ struct TerminalState {
         cursor = max(0, min(ids.count - 1, cursor + delta))
         picked = nil
     }
-    // First click on a slice selects it, a second one opens it.
-    mutating func pick(_ id: Int) {
-        guard id != navigation.current else { return }
-        if picked == id {
-            if tree.items[id].kind == .folder { open(id) }
-            return
+    // A click opens a folder and selects anything else.
+    mutating func click(_ target: TerminalTarget) {
+        switch target {
+        case .hole: back()
+        case .slice(let sector) where tree.items[sector.id].kind == .folder: open(sector.id)
+        case .slice(let sector):
+            if let row = ids.firstIndex(of: sector.id) { cursor = row }
+            picked = sector.id
+        case .row(let id) where tree.items[id].kind == .folder: open(id)
+        case .row(let id):
+            if let row = ids.firstIndex(of: id) { move(row - cursor) }
         }
-        if let row = ids.firstIndex(of: id) { cursor = row }
-        picked = id
     }
     mutating func open(_ id: Int) {
         guard tree.items[id].kind == .folder, id != navigation.current else { return }
@@ -43,23 +46,6 @@ struct TerminalState {
         let trail = tree.trail(from)
         cursor = ids.firstIndex(where: trail.contains) ?? 0
         scroll = 0
-    }
-    // Whether the next click on this target opens it, rather than selecting it.
-    func opens(_ target: TerminalTarget) -> Bool {
-        switch target {
-        case .slice(let sector): picked == sector.id && tree.items[sector.id].kind == .folder
-        case .row(let id): picked == nil && selected == id && tree.items[id].kind == .folder
-        case .hole: false
-        }
-    }
-    mutating func click(_ target: TerminalTarget) {
-        switch target {
-        case .slice(let sector): pick(sector.id)
-        case .hole: back()
-        case .row(let id):
-            if opens(target) { open(id) }
-            else if let index = ids.firstIndex(of: id) { move(index - cursor) }
-        }
     }
     mutating func toggleMeasure() {
         let keep = selected
@@ -302,21 +288,22 @@ struct TerminalScreen {
         // Hover previews an item everywhere at once: its slice, its row, the
         // middle of the chart and the detail line. The selection stays put.
         var highlight = (picked ?? state.selected).flatMap { chart?.sector($0) }
-        var label = picked.map { [tree.items[$0].name, ByteText.short(tree.items[$0].usage[state.measure]), "click to open"] }
-            ?? [ByteText.short(folder.usage[state.measure]), state.measure.rawValue]
+        func title(_ id: Int) -> [String] {
+            let shown = size(tree.items[id])
+            return [tree.items[id].name, shown.bytes, shown.share]
+        }
+        var label = picked.map(title) ?? [ByteText.short(folder.usage[state.measure]), state.measure.rawValue]
         var hoverRow: Int?
         var hoverDetail: String?
-        func preview(_ id: Int, _ target: TerminalTarget) {
-            let item = tree.items[id]
+        func preview(_ id: Int) {
             highlight = chart?.sector(id)
-            label = [item.name, size(item).bytes, state.opens(target) ? "click to open" : size(item).share]
+            label = title(id)
             hoverDetail = describe(id)
         }
         switch hover {
         case .slice(let sector)?:
             hoverRow = sector.branch
-            // Clicking a gray slice picks the folder it belongs to.
-            guard sector.grouped, picked != sector.id else { preview(sector.id, .slice(sector)); break }
+            guard sector.grouped else { preview(sector.id); break }
             let share = sector.end - sector.start
             highlight = sector
             label = ["Smaller items", ByteText.short(Int64(share * Double(total))),
@@ -324,7 +311,7 @@ struct TerminalScreen {
             hoverDetail = (sector.id == focus ? "" : path(sector.id) + " · ") + "Items too small to draw separately"
         case .row(let id)?:
             hoverRow = id
-            preview(id, .row(id))
+            preview(id)
         case .hole? where state.navigation.canGoBack: label.append("click to go back")
         case .hole?, nil: break
         }

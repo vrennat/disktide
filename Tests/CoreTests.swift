@@ -403,10 +403,8 @@ private func run(_ root: Script, limit: Int = Int.max,
         // Just right of noon on the inner ring is the largest child.
         let hit = chart.hit(column: chart.columns / 2 + 1, row: chart.rows / 2 - Int(Double(min(chart.columns, chart.rows * 2)) * 0.12))
         try expect(hit?.id == state.selected, "chart click finds the largest folder")
-        state.pick(state.selected!)
-        try expect(state.navigation.current == 0, "one click only selects")
-        state.pick(state.picked!)
-        try expect(state.navigation.current != 0, "second click opens")
+        state.click(.slice(hit!))
+        try expect(state.navigation.current == hit!.id, "one click opens a folder")
         state.back()
         state.open(state.selected!)
         try expect(state.ids.count == 1 && state.navigation.canGoBack, "drill in")
@@ -479,15 +477,12 @@ private func run(_ root: Script, limit: Int = Int.max,
         try expect(!plain(screen((list, 3), status: "Shown").lines[38]).contains("Shown"), "hover first")
         try expect(plain(screen(nil, status: "Shown").lines[38]).hasPrefix("Shown"), "status returns")
 
-        // Clicking what is hovered selects, says so, then opens.
-        let second = TerminalLayout.top + 1
-        let target = screen((list, second)).hover!
-        try expect(!state.opens(target), "first click selects")
-        state.click(target)
-        try expect(state.cursor == 1 && state.opens(target), "selected")
-        try expect(screen((list, second)).lines.contains { plain($0).contains("click to open") }, "says it opens")
-        state.click(target)
-        try expect(state.navigation.current == tree.items[0].children[1], "opened")
+        // One click on a folder's row opens it. A file's row is only selected.
+        let file = state.ids.firstIndex { tree.items[$0].kind == .file }!
+        state.click(screen((list, TerminalLayout.top + file)).hover!)
+        try expect(state.cursor == file && state.navigation.current == 0, "file row selects")
+        state.click(screen((list, TerminalLayout.top + 1)).hover!)
+        try expect(state.navigation.current == tree.items[0].children[1], "folder row opens")
 
         // The same resting pointer now previews the new folder, and the hole goes back.
         try expect(screen((list, TerminalLayout.top)).hover == .row(state.ids[0]), "no stale target")
@@ -496,6 +491,27 @@ private func run(_ root: Script, limit: Int = Int.max,
         try expect(hole.hover == .hole && hole.lines.contains { plain($0).contains("click to go back") }, "hole")
         state.click(.hole)
         try expect(state.navigation.current == 0, "back")
+
+        // A nested file's slice is selected in place, with its share shown.
+        let sectors = idle.layout.chart!.rings.sectors
+        let nested = sectors.first { $0.level == 1 && !$0.grouped && tree.items[$0.id].kind == .file }!
+        state.click(.slice(nested))
+        try expect(state.navigation.current == 0 && state.picked == nested.id, "file slice selects")
+        let share = ByteText.share(tree.items[nested.id].usage.allocated, of: tree.items[0].usage.allocated)
+        let middleRow = TerminalLayout.top + idle.layout.chart!.rows / 2
+        try expect(plain(screen(nil).lines[middleRow + 1]).contains(share), "share in the middle")
+        // Gray slices open the folder they belong to, unless it is already open.
+        func gray(_ id: Int) -> TerminalTarget {
+            .slice(Sector(id: id, branch: id, rank: -1, level: 1, start: 0, end: 0.1, grouped: true))
+        }
+        state.click(gray(0))
+        try expect(state.navigation.current == 0 && !state.navigation.canGoBack, "already here")
+        state.click(gray(tree.items[0].children[0]))
+        try expect(state.navigation.current == tree.items[0].children[0], "gray slice opens its folder")
+        // A second click read before the next frame still means the old frame's target.
+        state.click(gray(tree.items[0].children[0]))
+        state.back()
+        try expect(state.navigation.current == 0, "one click, one step")
 
         // Narrow windows have no chart but still hover rows.
         let narrow = TerminalScreen(&state, width: 60, height: 20, palette: palette, pointer: (5, 3))
