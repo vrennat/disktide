@@ -52,7 +52,7 @@ private func paint(_ lines: [String]) {
 enum Terminal {
     static func run(_ arguments: [String]) -> Int32 {
         guard arguments.count <= 1, arguments.first?.hasPrefix("-") != true else {
-            fputs("usage: DiskTide --tui [folder]\n", stderr)
+            fputs("usage: disktide [folder]\n", stderr)
             return 2
         }
         // The scanner never follows links, so follow one given as the folder.
@@ -62,12 +62,12 @@ enum Terminal {
         let url = URL(fileURLWithPath: resolved.map { String(cString: $0) } ?? given, isDirectory: true)
         var directory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
-            fputs("DiskTide: not a folder: \(TerminalText.clean(url.path))\n", stderr)
+            fputs("disktide: not a folder: \(TerminalText.clean(url.path))\n", stderr)
             return 1
         }
         var saved = termios()
         guard isatty(STDIN_FILENO) == 1, isatty(STDOUT_FILENO) == 1, tcgetattr(STDIN_FILENO, &saved) == 0 else {
-            fputs("DiskTide: --tui needs an interactive terminal\n", stderr)
+            fputs("disktide: terminal mode needs an interactive terminal\n", stderr)
             return 1
         }
         setlocale(LC_CTYPE, "en_US.UTF-8")   // For wcwidth on non-ASCII names.

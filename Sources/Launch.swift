@@ -3,8 +3,8 @@ import AppKit
 @main enum DiskTide {
     @MainActor static func main() {
         // Before NSApplication, so terminal mode gets no Dock icon or window.
-        if CommandLine.arguments.dropFirst().first == "--tui" {
-            exit(Terminal.run(Array(CommandLine.arguments.dropFirst(2))))
+        if let folders = Command.terminalArguments(CommandLine.arguments) {
+            exit(Terminal.run(folders))
         }
         let app = NSApplication.shared
         let delegate = AppDelegate(smoke: CommandLine.arguments.contains("--smoke-test"))

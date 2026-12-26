@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1090, height: 700),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "DiskTide Next"
+        window.title = "DiskTide"
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: WindowView(model: explorer))
         window.setContentSize(NSSize(width: 1090, height: 700))
@@ -24,6 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             explorer.start(Bundle.main.bundleURL)
             Task { await checkLaunch() }
         } else {
+            if Command.installed(Bundle.main.bundleURL), let executable = Bundle.main.executableURL {
+                Command.link(to: executable)
+            }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }

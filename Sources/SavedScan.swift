@@ -12,7 +12,7 @@ struct SavedScan: Sendable {
 
     static var directory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("local.tanner.DiskTide.Next/scans", isDirectory: true)
+            .appendingPathComponent("local.tanner.DiskTide/scans", isDirectory: true)
     }
 
     static func file(for root: URL, in directory: URL = directory) -> URL {

@@ -7,6 +7,6 @@ for file in Sources/*.swift; do
     if [ "$file" != "Sources/Launch.swift" ]; then set -- "$@" "$file"; fi
 done
 compile "$@" Tests/Preview.swift -o "$build/Preview"
-mkdir -p "$build/next-previews"
-"$build/Preview" "$build/next-previews"
+mkdir -p "$build/previews"
+"$build/Preview" "$build/previews"
 check_space

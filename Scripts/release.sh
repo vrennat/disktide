@@ -26,11 +26,11 @@ identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer I
 # Sign a copy, so the local build keeps its ad hoc signature. Without -X it
 # would bring along Finder metadata, which codesign refuses.
 out="$build/release"
-app="$out/DiskTide Next.app"
+app="$out/DiskTide.app"
 zip="$out/DiskTide-$version.zip"
 rm -rf "$out"
 mkdir -p "$out"
-cp -RX "DiskTide Next.app" "$app"
+cp -RX "DiskTide.app" "$app"
 codesign --force --sign "$identity" --options runtime --timestamp "$app"
 codesign --verify --strict "$app"
 

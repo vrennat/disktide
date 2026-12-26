@@ -2,10 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 . Scripts/environment.sh
-app="$PWD/DiskTide Next.app"
+app="$PWD/DiskTide.app"
 if [ -L "$app" ] || { [ -e "$app" ] && {
-    [ ! -f "$build/created-next-bundle" ] ||
-    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null || true)" != local.tanner.DiskTide.Next ]
+    [ ! -f "$build/created-bundle" ] ||
+    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null || true)" != local.tanner.DiskTide ]
 }; }; then
     echo "Destination not owned by this build: $app" >&2
     exit 1
@@ -31,7 +31,7 @@ cp -X "$build/DiskTide" "$signed/Contents/MacOS/DiskTide"
 codesign --force --sign - --timestamp=none "$signed"
 codesign --verify --strict "$signed"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/_CodeSignature"
-touch "$build/created-next-bundle"
+touch "$build/created-bundle"
 # Rename individual outputs, leaving existing running executables mapped.
 for part in Info.plist Resources/DiskTide.icns _CodeSignature/CodeResources MacOS/DiskTide; do
     mv -f "$signed/Contents/$part" "$app/Contents/$part"

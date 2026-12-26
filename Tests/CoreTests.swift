@@ -86,7 +86,8 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("terminal hover previews without selecting and agrees with clicks", terminalHover),
             ("terminal chart matches the window's grouping and rests in full color", terminalColors),
             ("terminal status and title", terminalStatus),
-            ("saved scan round trip and damaged files", savedScan)
+            ("saved scan round trip and damaged files", savedScan),
+            ("disktide command link and arguments", command)
         ]
         var failuresSeen = 0
         for (label, test) in tests {
@@ -590,6 +591,41 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try Data(bad).write(to: path)
             try expect(SavedScan.load(tree.root, in: store) == nil, "damaged file is ignored")
         }
+    }
+
+    private static func command() throws {
+        let app = "/Applications/DiskTide.app/Contents/MacOS/DiskTide"
+        try expect(Command.terminalArguments(["/usr/local/bin/disktide", "/tmp"]) == ["/tmp"], "by path")
+        try expect(Command.terminalArguments(["disktide"]) == [], "by name")
+        try expect(Command.terminalArguments([app, "--tui", "/tmp"]) == ["/tmp"], "flag")
+        try expect(Command.terminalArguments([app]) == nil && Command.terminalArguments([app, "--smoke-test"]) == nil, "window")
+        let home = URL(fileURLWithPath: "/Users/me")
+        for (path, ok) in [("/Applications/DiskTide.app", true), ("/Users/me/Applications/DiskTide.app", true),
+                           ("/Users/me/Downloads/DiskTide.app", false)] {
+            try expect(Command.installed(URL(fileURLWithPath: path), home: home) == ok, path)
+        }
+
+        let files = FileManager.default
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("bin-\(getpid())")
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let link = folder.appendingPathComponent("disktide")
+        let target = { try files.destinationOfSymbolicLink(atPath: link.path) }
+        let executable = URL(fileURLWithPath: app)
+        let missing = folder.appendingPathComponent("missing")
+        try expect(Command.link(to: executable, in: [missing]) == nil, "no folder")
+        try expect(Command.link(to: executable, in: [missing, folder]) == link && target() == app, "first usable folder")
+        try expect(Command.link(to: executable, in: [folder]) == link && target() == app, "again")
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/old/DiskTide Next.app/Contents/MacOS/DiskTide")
+        try expect(Command.link(to: executable, in: [folder]) == link && target() == app, "replaces an old link of ours")
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/usr/bin/true")
+        try expect(Command.link(to: executable, in: [folder]) == nil && target() == "/usr/bin/true", "keeps another link")
+        try files.removeItem(at: link)
+        try Data("mine".utf8).write(to: link)
+        try expect(Command.link(to: executable, in: [folder]) == nil
+                   && Data(contentsOf: link) == Data("mine".utf8), "keeps a file")
     }
 
     private static func deepSummary() throws {
