@@ -112,7 +112,6 @@ extension DiskTree {
     var outcome: String {
         switch end {
         case .cancelled: "Cancelled"
-        case .limit: "Entry limit reached"
         case .memory: "Memory limit reached"
         case .complete: stats.issues == 0 ? "Scan complete" : "Partial scan"
         }
@@ -121,7 +120,6 @@ extension DiskTree {
         switch end {
         case .cancelled: return "Scan cancelled. Sizes reflect only the entries visited."
         case .memory: return "Identity index budget reached. Sizes are partial. Scan a smaller folder."
-        case .limit: return "Stopped at \(stats.entries.formatted()) entries. Sizes are partial."
         case .complete:
             if let reason = items[0].problem { return "Partial scan · \(reason)" }
             let count = stats.issues

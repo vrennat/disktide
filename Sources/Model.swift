@@ -88,7 +88,7 @@ struct ProgressInfo: Sendable {
 }
 
 enum ScanEnd: Equatable, Sendable {
-    case complete, cancelled, limit, memory
+    case complete, cancelled, memory
 }
 
 struct DiskTree: Sendable {

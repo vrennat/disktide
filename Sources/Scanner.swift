@@ -1,15 +1,12 @@
 import Foundation
 
 struct Scanner {
-    // An optional explicit stop is useful for tests and small preview runs.
-    private let limit: Int
     private let budget: ScanBudget
     private let measure: Measure
     private let openRoot: (URL) throws -> any DirectoryCursor
 
-    init(limit: Int = .max, budget: ScanBudget = ScanBudget(), measure: Measure = .allocated,
+    init(budget: ScanBudget = ScanBudget(), measure: Measure = .allocated,
          openRoot: @escaping (URL) throws -> any DirectoryCursor = { try LocalDirectory($0) }) {
-        self.limit = limit
         self.budget = budget
         self.measure = measure
         self.openRoot = openRoot
@@ -29,7 +26,7 @@ struct Scanner {
                 progress(run.snapshot())
                 reportAt = .now + .milliseconds(100)
             }
-            if !run.step(limit: limit) { break }
+            if !run.step() { break }
         }
         (run.stack.first?.cursor as? LocalDirectory)?.stopReading()
         while !run.stack.isEmpty { run.finishFolder(interrupted: true) }
@@ -127,7 +124,7 @@ private final class Walk {
         return id
     }
 
-    func step(limit: Int) -> Bool {
+    func step() -> Bool {
         guard let frame = stack.last else { return false }
         let name: String
         do {
@@ -142,7 +139,6 @@ private final class Walk {
             finishFolder(interrupted: true)
             return true
         }
-        guard stats.entries < limit else { end = .limit; return false }
         guard index.cost < budget.indexBytes else { end = .memory; return false }
         stats.entries += 1
         stats.current = name

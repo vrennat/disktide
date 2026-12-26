@@ -51,9 +51,8 @@ private final class Script: DirectoryCursor {
 }
 
 private let base = URL(fileURLWithPath: "/fixture", isDirectory: true)
-private func run(_ root: Script, limit: Int = Int.max,
-                 cancel: () -> Bool = { false }) -> DiskTree {
-    Scanner(limit: limit) { _ in root }.scan(base, cancelled: cancel)
+private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
+    Scanner { _ in root }.scan(base, cancelled: cancel)
 }
 
 @main enum CoreTests {
@@ -69,7 +68,7 @@ private func run(_ root: Script, limit: Int = Int.max,
             ("pre-cancellation", preCancel),
             ("hard link added mid-scan", changingLinks),
             ("cancellation at final directory read", lateCancel),
-            ("entry cap and empty folder", bounded),
+            ("empty folder", emptyFolder),
             ("sector proportions and hit testing", chart),
             ("sub-pixel grouping", grouped),
             ("overflow and size labels", sizes),
@@ -240,10 +239,8 @@ private func run(_ root: Script, limit: Int = Int.max,
         try expect(t.items[0].children == [2,1], "retained list sorted")
     }
 
-    private static func bounded() throws {
-        let t = run(Script(1, [("a", file(2, 4, 1)), ("b", file(3, 1, 1))]), limit: 1)
-        try expect(t.end == .limit && t.partial && t.stats.entries == 1, "limit")
-        let empty = run(Script(1, []), limit: 0)
+    private static func emptyFolder() throws {
+        let empty = run(Script(1, []))
         try expect(!empty.partial && Rings(tree: empty, focus: 0, measure: .logical).sectors.isEmpty, "empty")
     }
 

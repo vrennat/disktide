@@ -75,7 +75,7 @@ final class LocalDirectory: DirectoryCursor {
     private var lookahead = 0
     private static let flags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK
 
-    convenience init(_ root: URL, bulk: Bool = true, workers: Int = 6) throws {
+    convenience init(_ root: URL, bulk: Bool = true) throws {
         guard root.isFileURL else { throw ReadFailure("Choose a local filesystem location.") }
         let fd = root.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
@@ -85,7 +85,7 @@ final class LocalDirectory: DirectoryCursor {
         let apfs = fd >= 0 && fstatfs(fd, &fs) == 0 && withUnsafeBytes(of: &fs.f_fstypename) {
             $0.starts(with: [97, 112, 102, 115, 0])
         }
-        try self.init(fd: fd, expected: nil, bulk: bulk && apfs, pool: workers > 0 && bulk && apfs ? PrefetchPool(width: workers) : nil)
+        try self.init(fd: fd, expected: nil, bulk: bulk && apfs, pool: bulk && apfs ? PrefetchPool(width: 6) : nil)
     }
 
     private init(fd: Int32, expected: FileID?, bulk: Bool, pool: PrefetchPool?) throws {
