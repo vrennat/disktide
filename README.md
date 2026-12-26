@@ -75,3 +75,7 @@ The builder updates only this project’s own output. Keep `.build/created-next-
 The tests cover sparse lengths and allocation, link loops, a replaced directory, hard-link attribution across branches and changing link counts, a FIFO, device boundaries, failed opens and interrupted reads, cancellation at three stages, partial totals, sorted navigation, chart geometry and overflow. Test code creates and cleans only its own synthetic fixtures. The smoke test scans the app’s own bundle and exits. The preview test checks the chooser configuration and captures Finder handoff URLs with a recording substitute. It leaves other windows alone.
 
 Live clicks in the chooser, actual Finder selection, OS privacy prompts, remote filesystems and physical APFS clone or snapshot behavior were not exercised. Device boundaries and permission errors have deterministic synthetic tests. See [performance measurements](Benchmarks/RESULTS.md) for real traversal scope and access gaps. The preview images use synthetic files and a scripted progress state.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
