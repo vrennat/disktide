@@ -1,0 +1,292 @@
+import Foundation
+
+// Pure drawing for --tui: state and a terminal size in, lines of text out.
+
+struct TerminalState {
+    var tree: DiskTree
+    var navigation = Navigation()
+    var measure = Measure.allocated
+    var cursor = 0
+    var scroll = 0
+    var picked: Int?   // Clicked in the chart, at any depth.
+
+    var ids: [Int] { tree.items[navigation.current].order(measure) }
+    var selected: Int? { ids.indices.contains(cursor) ? ids[cursor] : nil }
+
+    mutating func move(_ delta: Int) {
+        cursor = max(0, min(ids.count - 1, cursor + delta))
+        picked = nil
+    }
+    // First click on a slice selects it, a second one opens it.
+    mutating func pick(_ id: Int) {
+        guard id != navigation.current else { return }
+        if picked == id {
+            if tree.items[id].kind == .folder { open(id) }
+            return
+        }
+        if let row = ids.firstIndex(of: id) { cursor = row }
+        picked = id
+    }
+    mutating func open(_ id: Int) {
+        guard tree.items[id].kind == .folder, id != navigation.current else { return }
+        navigation.visit(id, in: tree)
+        picked = nil
+        cursor = 0
+        scroll = 0
+    }
+    mutating func back() {
+        guard navigation.canGoBack else { return }
+        let from = navigation.current
+        navigation.back()
+        picked = nil
+        // A jump across rings lands on the ancestor row that leads back down.
+        let trail = tree.trail(from)
+        cursor = ids.firstIndex(where: trail.contains) ?? 0
+        scroll = 0
+    }
+    mutating func toggleMeasure() {
+        let keep = selected
+        measure = measure == .allocated ? .logical : .allocated
+        picked = nil
+        cursor = keep.flatMap(ids.firstIndex(of:)) ?? 0
+    }
+}
+
+enum TerminalText {
+    // File names are untrusted: control characters must never reach the terminal.
+    static func clean(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.map {
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: "?"
+            default: $0
+            }
+        }))
+    }
+
+    private static func width(_ c: Character) -> Int {
+        guard let first = c.unicodeScalars.first else { return 0 }
+        if first.properties.isEmojiPresentation { return 2 }
+        return max(0, Int(wcwidth(wchar_t(first.value))))
+    }
+
+    static func width(_ text: String) -> Int { text.reduce(0) { $0 + width($1) } }
+
+    static func age(since date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(seconds / 60) min ago" }
+        if seconds < 86400 { return "\(seconds / 3600) h ago" }
+        return "\(seconds / 86400) d ago"
+    }
+
+    // Truncate or pad to exactly the given number of columns.
+    static func fit(_ text: String, _ columns: Int, right: Bool = false) -> String {
+        guard columns > 0 else { return "" }
+        var result = clean(text)
+        var used = width(result)
+        if used > columns {
+            var cut = ""
+            used = 1
+            for c in result {
+                if used + width(c) > columns { break }
+                cut.append(c)
+                used += width(c)
+            }
+            result = cut + "…"
+        }
+        let pad = String(repeating: " ", count: columns - used)
+        return right ? pad + result : result + pad
+    }
+}
+
+struct TerminalPalette {
+    var truecolor = true
+    static let gray: UInt32 = 0x777777
+
+    func code(_ rgb: UInt32, background: Bool = false) -> String {
+        let r = Int(rgb >> 16), g = Int((rgb >> 8) & 255), b = Int(rgb & 255)
+        let lead = background ? 48 : 38
+        if truecolor { return "\u{1B}[\(lead);2;\(r);\(g);\(b)m" }
+        func cube(_ v: Int) -> Int { v < 48 ? 0 : v < 115 ? 1 : (v - 35) / 40 }
+        return "\u{1B}[\(lead);5;\(16 + 36 * cube(r) + 6 * cube(g) + cube(b))m"
+    }
+
+    static func shade(_ rgb: UInt32, _ factor: Double) -> UInt32 {
+        func scale(_ v: UInt32) -> UInt32 { UInt32(min(255, Double(v) * factor)) }
+        return scale(rgb >> 16) << 16 | scale((rgb >> 8) & 255) << 8 | scale(rgb & 255)
+    }
+}
+
+// The chart occupies columns x rows cells; each cell is two square pixels.
+struct TerminalChart {
+    let columns: Int
+    let rows: Int
+    let rings: Rings
+    private let levels: [[(order: Int, sector: Sector)]]
+
+    init(columns: Int, rows: Int, rings: Rings) {
+        self.columns = columns
+        self.rows = rows
+        self.rings = rings
+        var levels = Array(repeating: [(order: Int, sector: Sector)](), count: Rings.levels)
+        for sector in rings.sectors {
+            levels[sector.level].append((levels[sector.level].count, sector))
+        }
+        self.levels = levels
+    }
+
+    private var radius: Double { Double(min(columns, rows * 2)) / 2 }
+
+    // Sectors on one level are in angle order, so binary search them.
+    private func find(px: Int, py: Int) -> (order: Int, sector: Sector)? {
+        let x = (Double(px) + 0.5 - Double(columns) / 2) / radius
+        let y = (Double(py) + 0.5 - Double(rows)) / radius
+        let r = hypot(x, y)
+        guard r >= Rings.hole, r < 1 else { return nil }
+        let level = levels[min(Rings.levels - 1, Int((r - Rings.hole) / rings.width))]
+        let raw = atan2(x, -y) / (2 * Double.pi)
+        let turn = raw < 0 ? raw + 1 : raw
+        var low = 0, high = level.count
+        while low < high {
+            let mid = (low + high) / 2
+            if level[mid].sector.end <= turn { low = mid + 1 } else { high = mid }
+        }
+        guard low < level.count, turn >= level[low].sector.start else { return nil }
+        return level[low]
+    }
+
+    // A click covers both half-cell pixels.
+    func hit(column: Int, row: Int) -> Sector? {
+        guard (0..<columns).contains(column), (0..<rows).contains(row) else { return nil }
+        return (find(px: column, py: row * 2) ?? find(px: column, py: row * 2 + 1))?.sector
+    }
+
+    func lines(highlight: Int?, palette: TerminalPalette, label: [String]) -> [String] {
+        let focused = highlight.flatMap { id in rings.sectors.first { !$0.grouped && $0.id == id } }
+        func color(_ px: Int, _ py: Int) -> UInt32? {
+            guard let (order, sector) = find(px: px, py: py) else { return nil }
+            let base = sector.rank < 0 ? TerminalPalette.gray
+                : BranchColors.shades[sector.rank % BranchColors.shades.count]
+            var factor = (1.0 - Double(sector.level) * 0.09) * (order % 2 == 0 ? 1.0 : 0.84)
+            if let focused {
+                if sector.id == focused.id && !sector.grouped { factor = 1.4 }
+                else if sector.branch != focused.branch { factor *= 0.65 }
+            }
+            return TerminalPalette.shade(base, factor)
+        }
+        let hole = max(0, Int(radius * Rings.hole * 2) - 2)
+        let top = rows / 2 - label.count / 2
+        return (0..<rows).map { row in
+            var line = "\u{1B}[0m"
+            var column = 0
+            var fg: UInt32?, bg: UInt32?   // What the terminal currently has set.
+            // Escape codes are most of a frame, so send only what changes.
+            func put(_ glyph: String, _ front: UInt32?, _ back: UInt32?) {
+                if back == nil && bg != nil { line += "\u{1B}[49m"; bg = nil }
+                if let front, front != fg { line += palette.code(front); fg = front }
+                if let back, back != bg { line += palette.code(back, background: true); bg = back }
+                line += glyph
+            }
+            let text = label.indices.contains(row - top) && hole > 0 ? label[row - top] : nil
+            let textWidth = text.map { min(hole, TerminalText.width($0)) } ?? 0
+            let textStart = (columns - textWidth) / 2
+            while column < columns {
+                if let text, textWidth > 0, column == textStart {
+                    line += "\u{1B}[0;1m" + TerminalText.fit(text, textWidth) + "\u{1B}[0m"
+                    fg = nil
+                    bg = nil
+                    column += textWidth
+                    continue
+                }
+                switch (color(column, row * 2), color(column, row * 2 + 1)) {
+                case (nil, nil): put(" ", nil, nil)
+                case (let a?, nil): put("▀", a, nil)
+                case (nil, let b?): put("▄", b, nil)
+                case (let a?, let b?) where a == b: put(" ", nil, a)
+                case (let a?, let b?): put("▀", a, b)
+                }
+                column += 1
+            }
+            return line + "\u{1B}[0m"
+        }
+    }
+}
+
+struct TerminalScreen {
+    let lines: [String]
+    let chart: TerminalChart?   // Drawn at column 0, row `top`.
+    let listColumn: Int
+    let listRows: Range<Int>
+    static let top = 2
+
+    init(_ state: inout TerminalState, width: Int, height: Int, palette: TerminalPalette,
+         status: String? = nil, age: String? = nil) {
+        let tree = state.tree
+        let focus = state.navigation.current
+        let folder = tree.items[focus]
+        let ids = state.ids
+        let picked = state.picked
+        state.move(0)
+        state.picked = picked
+        let body = max(0, height - 4)
+        state.scroll = max(0, min(state.scroll, ids.count - body, state.cursor))
+        if state.cursor >= state.scroll + body { state.scroll = state.cursor - body + 1 }
+
+        let chartWidth = width >= 72 && body >= 8 ? min(width * 55 / 100, body * 2) : 0
+        let chart = chartWidth > 0
+            ? TerminalChart(columns: chartWidth, rows: body,
+                            // Slivers under about a pixel only add noise.
+                            rings: Rings(tree: tree, focus: focus, measure: state.measure, smallest: 0.006))
+            : nil
+        let label = picked.map { [tree.items[$0].name, ByteText.short(tree.items[$0].usage[state.measure]), "click to open"] }
+            ?? [ByteText.short(folder.usage[state.measure]), state.measure.rawValue]
+        let drawn = chart?.lines(highlight: picked ?? state.selected, palette: palette,
+                                 label: label.map(TerminalText.clean)) ?? []
+        let listColumn = chart == nil ? 0 : chartWidth + 2
+        let listWidth = max(0, width - listColumn)
+
+        var lines = [
+            "\u{1B}[1m" + TerminalText.fit(tree.url(focus).path, width) + "\u{1B}[0m",
+            "\u{1B}[2m" + TerminalText.fit(
+                "\(ByteText.short(folder.usage[state.measure])) \(state.measure.rawValue.lowercased())"
+                + " · \(ids.count.formatted()) " + (ids.count == 1 ? "item" : "items")
+                + (age.map { " · scanned \($0), r rescans" } ?? "")
+                + (tree.partial ? " · PARTIAL (\(tree.stats.issues) unreadable)" : ""), width) + "\u{1B}[0m",
+        ]
+        let total = folder.usage[state.measure]
+        for row in 0..<body {
+            var line = chart == nil ? "" : drawn[row] + "  "
+            let index = state.scroll + row
+            if ids.indices.contains(index) {
+                let id = ids[index]
+                let item = tree.items[id]
+                let bytes = item.usage[state.measure]
+                let unknown = item.kind.excluded || ((item.issueCount > 0 || item.unfinished) && bytes == 0)
+                let name = item.name + (item.kind == .folder ? "/" : "")
+                    + (item.issueCount > 0 || item.unfinished ? " !" : "")
+                let numbers = TerminalText.fit(unknown ? "—" : ByteText.share(bytes, of: total), 6, right: true)
+                    + TerminalText.fit(unknown ? "—" : ByteText.short(bytes), 9, right: true)
+                let small = bytes == 0 || Double(bytes) < Double(total) * 0.0012
+                let dot = palette.code(small ? TerminalPalette.gray
+                    : BranchColors.shades[index % BranchColors.shades.count]) + "■\u{1B}[0m "
+                let text = TerminalText.fit(name, listWidth - 2 - 15) + numbers
+                line += dot + (index == state.cursor ? "\u{1B}[7m" + text + "\u{1B}[0m" : text)
+            } else if row == 0 && ids.isEmpty {
+                line += TerminalText.fit(folder.problem ?? "Folder is empty", listWidth)
+            }
+            lines.append(line)
+        }
+        let detail = (picked ?? state.selected).map { id in
+            let below = tree.trail(id).drop { $0 != focus }.dropFirst().map { tree.items[$0].name }
+            return below.joined(separator: "/") + " · "
+                + ByteText.short(tree.items[id].usage[state.measure]) + " · " + tree.detail(id)
+        } ?? ""
+        lines.append("\u{1B}[2m" + TerminalText.fit(status ?? detail, width) + "\u{1B}[0m")
+        lines.append("\u{1B}[2m" + TerminalText.fit(
+            "↑↓ select  ⏎/→ open  ← back  m size  o Finder  r rescan  q quit", width) + "\u{1B}[0m")
+        self.lines = Array(lines.prefix(max(0, height)))
+        self.chart = chart
+        self.listColumn = listColumn
+        self.listRows = Self.top..<(Self.top + body)
+    }
+}

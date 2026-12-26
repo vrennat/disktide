@@ -1,0 +1,458 @@
+import Foundation
+import Darwin
+
+private struct TestError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { self.errorDescription = message }
+}
+private func expect(_ ok: @autoclosure () -> Bool, _ message: String,
+                    file: StaticString = #fileID, line: UInt = #line) throws {
+    if !ok() { throw TestError("\(file):\(line) — \(message)") }
+}
+
+private func folder(_ inode: UInt64, device: Int32 = 7) -> Metadata {
+    Metadata(identity: FileID(device: device, inode: inode), kind: .folder)
+}
+private func file(_ inode: UInt64, _ blocks: Int64, _ length: Int64) -> Metadata {
+    Metadata(identity: FileID(device: 7, inode: inode), kind: .file,
+             usage: Usage(allocated: blocks * 512, logical: length))
+}
+private final class Script: DirectoryCursor {
+    var identity: FileID
+    var names: [String]
+    let entries: [String: Metadata]
+    let folders: [String: Script]
+    var opens = [String]()
+    var failEnd = false
+    var atEnd: (() -> Void)?
+    var afterRead: (() -> Void)?
+    init(_ inode: UInt64, _ contents: [(String, Metadata)], _ children: [String: Script] = [:]) {
+        identity = folder(inode).identity
+        names = contents.map(\.0)
+        entries = Dictionary(uniqueKeysWithValues: contents)
+        folders = children
+    }
+    func next() throws -> String? {
+        if !names.isEmpty { return names.removeFirst() }
+        atEnd?()
+        if failEnd { throw TestError("Read interrupted") }
+        return nil
+    }
+    func inspect(_ name: String) throws -> Metadata {
+        afterRead?()
+        if name == "vanished" { throw TestError("Missing entry") }
+        return entries[name]!
+    }
+    func descend(_ name: String, expected: FileID) throws -> any DirectoryCursor {
+        opens.append(name)
+        guard let child = folders[name] else { throw TestError("Permission denied") }
+        return child
+    }
+}
+
+private let base = URL(fileURLWithPath: "/fixture", isDirectory: true)
+private func run(_ root: Script, limit: Int = Int.max,
+                 cancel: () -> Bool = { false }) -> DiskTree {
+    Scanner(limit: limit) { _ in root }.scan(base, cancelled: cancel)
+}
+
+@main enum CoreTests {
+    static func main() {
+        let tests: [(String, () throws -> Void)] = [
+            ("real files, sparse length, directory, hard link, symlink loop and FIFO", realFiles),
+            ("root symlink and replacement during traversal", replacement),
+            ("permission, metadata and partial directory failures", failures),
+            ("unopenable root", rootFailure),
+            ("device boundary and repeated folder", boundaries),
+            ("both measures, hard link order and sorting", hardLinks),
+            ("cancellation, retained totals and drill/back", cancellation),
+            ("pre-cancellation", preCancel),
+            ("hard link added mid-scan", changingLinks),
+            ("cancellation at final directory read", lateCancel),
+            ("entry cap and empty folder", bounded),
+            ("sector proportions and hit testing", chart),
+            ("sub-pixel grouping", grouped),
+            ("overflow and size labels", sizes),
+            ("grouped files, nested errors, mounts and cross-group hard links", summaries),
+            ("memory stop and grouped cancellation", boundedMemory),
+            ("rankings during grouped scans", rankings),
+            ("bulk metadata matches no-follow stats across pages", bulkParity),
+            ("malformed bulk data", malformedPage),
+            ("offline placeholders and depth limits", offline),
+            ("both measures survive partial pages and summarized subtrees", deepSummary),
+            ("cancel while waiting on a blocked worker", cancelBlocked),
+            ("prefetched name replaced before consumption", prefetchedReplacement),
+            ("terminal layout, hit testing, navigation and hostile names", terminal),
+            ("saved scan round trip and damaged files", savedScan)
+        ]
+        var failuresSeen = 0
+        for (label, test) in tests {
+            do { try test(); print("PASS", label) }
+            catch { print("FAIL", label, error.localizedDescription); failuresSeen += 1 }
+        }
+        if failuresSeen > 0 { exit(1) }
+        print("\(tests.count) core tests passed")
+    }
+
+    private static func fixture(_ work: (URL) throws -> Void) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("DiskTide-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        try work(root)
+    }
+
+    private static func realFiles() throws {
+        try fixture { root in
+            let fm = FileManager.default
+            let inner = root.appendingPathComponent("à folder")
+            try fm.createDirectory(at: inner, withIntermediateDirectories: false)
+            let small = inner.appendingPathComponent("🦦.bin")
+            let sparse = root.appendingPathComponent(".hidden")
+            try Data(repeating: 7, count: 8193).write(to: small)
+            try fm.linkItem(at: small, to: root.appendingPathComponent("second"))
+            try fm.createSymbolicLink(at: inner.appendingPathComponent("loop"), withDestinationURL: root)
+            try expect(mkfifo(root.appendingPathComponent("pipe").path, 0o600) == 0, "mkfifo")
+            try Data().write(to: sparse)
+            let handle = try FileHandle(forWritingTo: sparse)
+            try handle.truncate(atOffset: 1_000_000)
+            try handle.close()
+            var x = stat(), y = stat()
+            try expect(lstat(small.path, &x) == 0 && lstat(sparse.path, &y) == 0, "stat")
+            let before = try fm.contentsOfDirectory(atPath: root.path).sorted()
+            var updates = [ProgressInfo]()
+            let tree = Scanner().scan(root, progress: { updates.append($0) })
+            try expect(!tree.partial && tree.stats.files == 2 && tree.stats.entries == 6, "entry counts")
+            try expect(tree.stats.hardLinks == 1 && tree.stats.symlinks == 1 && tree.stats.special == 1, "skips")
+            try expect(tree.items[0].usage == Usage(allocated: (x.st_blocks + y.st_blocks) * 512,
+                                                   logical: 1_008_193), "measured sizes")
+            try expect(updates.last?.usage == tree.items[0].usage, "progress")
+            let after = try fm.contentsOfDirectory(atPath: root.path).sorted()
+            let data = try Data(contentsOf: small)
+            try expect(before == after && data == Data(repeating: 7, count: 8193), "fixture intact")
+        }
+    }
+
+    private static func replacement() throws {
+        try fixture { root in
+            let fm = FileManager.default
+            let child = root.appendingPathComponent("child", isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: false)
+            let cursor = try LocalDirectory(root)
+            let key = try cursor.inspect("child").identity
+            try fm.moveItem(at: child, to: root.appendingPathComponent("moved"))
+            try fm.createSymbolicLink(atPath: child.path, withDestinationPath: root.path)
+            let followed = try? cursor.descend("child", expected: cursor.identity)
+            try expect(followed == nil && Scanner().scan(child).partial, "no symlink root or descent")
+            try fm.removeItem(at: child)
+            try fm.createDirectory(at: child, withIntermediateDirectories: false)
+            let changed = try? cursor.descend("child", expected: key)
+            try expect(changed == nil, "identity changed")
+        }
+    }
+
+    private static func failures() throws {
+        let half = Script(2, [("kept", file(10, 2, 92))])
+        half.failEnd = true
+        let root = Script(1, [("half", folder(2)), ("denied", folder(3)),
+                              ("vanished", file(11, 1, 1)), ("ok", file(12, 4, 18))], ["half": half])
+        let t = run(root)
+        try expect(t.end == .complete && t.partial && t.stats.issues == 3 && t.items[0].issueCount == 3 && t.issues == [1,3,4], "issues")
+        try expect(t.items[0].usage == Usage(allocated: 3072, logical: 110), "retained")
+        try expect(t.detail(1) == "Read interrupted" && t.detail(3) == "Permission denied" &&
+                   t.items[4].kind == .unavailable, "visible reasons")
+    }
+
+    private static func rootFailure() throws {
+        let t = Scanner { _ in throw TestError("No permission") }.scan(base)
+        try expect(t.partial && t.stats.entries == 0 && t.detail(0) == "No permission", "root error")
+    }
+
+    private static func boundaries() throws {
+        let root = Script(1, [("other", folder(1, device: 8)), ("loop", folder(1))])
+        let t = run(root)
+        try expect(root.opens.isEmpty && t.stats.mounts == 1 && t.stats.revisited == 1, "no opens")
+        try expect(t.items[1].kind == .mount && t.items[2].kind == .revisited(0), "exclusions")
+    }
+
+    private static func hardLinks() throws {
+        for first in ["left", "right"] {
+            let second = first == "left" ? "right" : "left"
+            let linked = file(9, 8, 64)
+            let root = Script(1, [(first, folder(2)), (second, folder(3)), ("sparse", file(8, 0, 10000))],
+                              [first: Script(2, [("a", linked)]), second: Script(3, [("b", linked)])])
+            let t = run(root)
+            try expect(t.stats.files == 2 && t.stats.hardLinks == 1, "dedup")
+            try expect(t.items[0].usage == Usage(allocated: 4096, logical: 10064), "both totals")
+            try expect(t.items[0].order(.allocated).first == 1 && t.items[0].order(.logical).first == 5, "sort")
+            try expect(t.detail(4).hasSuffix("/\(first)/a"), "duplicate attribution")
+        }
+    }
+
+    private static func cancellation() throws {
+        var stop = false
+        let deep = Script(3, [("found", file(4, 8, 22)), ("later", file(5, 3, 9))])
+        deep.afterRead = { stop = true }
+        let root = Script(1, [("sub", folder(2))], ["sub": Script(2, [("deep", folder(3))], ["deep": deep])])
+        let t = run(root, cancel: { stop })
+        try expect(t.end == .cancelled && t.partial && t.stats.entries == 3, "cancel")
+        try expect(t.items.prefix(3).allSatisfy { $0.unfinished && $0.usage.logical == 22 }, "unwind")
+        try expect(t.trail(3) == [0,1,2,3] && t.url(3).path == "/fixture/sub/deep/found", "path")
+        var nav = Navigation()
+        nav.visit(3, in: t)
+        try expect(nav.current == 2 && nav.selection == 3, "outer file")
+        nav.back()
+        try expect(nav.current == 0 && nav.selection == nil && !nav.canGoBack, "back")
+        nav.visit(1, in: t); nav.visit(2, in: t); nav.back()
+        try expect(nav.current == 1, "drill back")
+    }
+
+    private static func preCancel() throws {
+        var opens = 0
+        let t = Scanner { _ in opens += 1; return Script(1, []) }.scan(base, cancelled: { true })
+        try expect(opens == 0 && t.end == .cancelled && t.partial && t.items[0].unfinished, "cancel before open")
+    }
+
+    private static func changingLinks() throws {
+        try fixture { dir in
+            let original = dir.appendingPathComponent("original")
+            try Data(repeating: 1, count: 22).write(to: original)
+            let cursor = try LocalDirectory(dir)
+            let first = try cursor.inspect("original")
+            try FileManager.default.linkItem(at: original, to: dir.appendingPathComponent("later"))
+            let other = try cursor.inspect("later")
+            let script = Script(1, [("initial", first), ("later", other)])
+            // Give the script the real device for this pair of observations.
+            script.identity = FileID(device: first.identity.device, inode: cursor.identity.inode)
+            let t = run(script)
+            try expect(t.stats.hardLinks == 1 && t.stats.files == 1 && t.stats.usage.logical == 22, "dynamic hard link")
+        }
+    }
+
+    private static func lateCancel() throws {
+        let root = Script(1, [("a", file(2, 1, 1)), ("z", file(3, 5, 2))])
+        var stop = false
+        root.atEnd = { stop = true }
+        let t = run(root, cancel: { stop })
+        try expect(t.end == .cancelled && t.items[0].unfinished && t.stats.files == 2, "finalization cancelled")
+        try expect(t.items[0].children == [2,1], "retained list sorted")
+    }
+
+    private static func bounded() throws {
+        let t = run(Script(1, [("a", file(2, 4, 1)), ("b", file(3, 1, 1))]), limit: 1)
+        try expect(t.end == .limit && t.partial && t.stats.entries == 1, "limit")
+        let empty = run(Script(1, []), limit: 0)
+        try expect(!empty.partial && Rings(tree: empty, focus: 0, measure: .logical).sectors.isEmpty, "empty")
+    }
+
+    private static func chart() throws {
+        let t = run(Script(1, [("a", folder(2)), ("b", file(4, 1, 3))], ["a": Script(2, [("deep", file(3, 3, 1))])]))
+        let rings = Rings(tree: t, focus: 0, measure: .allocated)
+        try expect(rings.sectors.count == 3 && rings.sectors[0].end == 0.75, "proportion")
+        try expect(rings.hit(x: 0.47, y: 0)?.id == 1 && rings.hit(x: 0.8, y: 0)?.id == 2, "level")
+        try expect(rings.hit(x: -0.32, y: -0.32)?.id == 3 && rings.hit(x: 0, y: 0) == nil, "wrap")
+        try expect(Rings(tree: t, focus: 0, measure: .logical).sectors.first?.id == 3, "measure switch")
+    }
+
+    private static func grouped() throws {
+        let t = run(Script(1, [("large", file(2, 9999, 9999)), ("tiny", file(3, 1, 1))]))
+        let r = Rings(tree: t, focus: 0, measure: .logical)
+        try expect(r.sectors.last?.grouped == true && r.sectors.last?.end == 1, "tiny tail")
+    }
+
+    private static func sizes() throws {
+        var size = Usage(allocated: .max, logical: 1)
+        try expect(!size.add(Usage(allocated: 10, logical: 1)) && size.allocated == .max, "saturation")
+        try expect(ByteText.short(1000) == "1 KB" && ByteText.short(0) == "0 B", "decimal units")
+        try expect(ByteText.share(1, of: 4) == "25%" && ByteText.share(0, of: 0) == "—", "share")
+    }
+
+    private static func summaries() throws {
+        let group = Script(2, [("a", file(10, 4, 312)), ("bad", folder(8)), ("mount", folder(2, device: 9)),
+                               ("child", folder(5)), ("unknown", folder(6))],
+                           ["child": Script(5, [("b", file(17, 7, 45))])])
+        let root = Script(1, [("fold", folder(2)), ("copy", file(10, 4, 312)), ("extra", file(11, 2, 74))], ["fold": group])
+        let t = Scanner(budget: ScanBudget(detailBytes: 0, shallowBytes: 0)) { _ in root }.scan(base)
+        try expect(t.stats.usage == Usage(allocated: 6656, logical: 431) && t.items[0].usage == t.stats.usage, "nested exact totals")
+        try expect(t.stats.issues == 2 && t.items[0].issueCount == 2 && t.partial, "hidden failures")
+        try expect(t.stats.hardLinks == 1 && t.stats.mounts == 1 && t.stats.grouped == 9, "hidden skip accounting")
+        try expect(t.items.count == 2 && t.items[1].kind == .group && t.url(1) == base, "summary path")
+        let second = Script(1, [("saved", file(2, 8, 60)), ("hidden", file(2, 8, 60)), ("more", file(3, 0, 99))])
+        let bytes = MemoryLayout<Item>.stride + 64 + 5
+        let mixed = Scanner(budget: ScanBudget(detailBytes: bytes, shallowBytes: 0)) { _ in second }.scan(base)
+        try expect(mixed.items[1].kind == .file && mixed.items[2].usage.logical == 99 &&
+                   mixed.stats.hardLinks == 1 && mixed.items[0].usage.logical == 159, "cross-group hardlink")
+    }
+
+    private static func boundedMemory() throws {
+        let root = Script(1, [("a", file(3, 8, 42)), ("b", file(4, 2, 100))])
+        let t = Scanner(budget: ScanBudget(indexBytes: 0)) { _ in root }.scan(base)
+        try expect(t.end == .memory && t.partial && t.items[0].unfinished, "index partial flag")
+        var stop = false
+        let sub = Script(2, [("found", file(7, 6, 112)), ("later", file(8, 1, 2))])
+        sub.afterRead = { stop = true }
+        let c = Scanner(budget: ScanBudget(detailBytes: 0, shallowBytes: 0)) { _ in
+            Script(1, [("sub", folder(2))], ["sub": sub])
+        }.scan(base, cancelled: { stop })
+        try expect(c.end == .cancelled && c.stats.files == 1 && c.items[0].usage == c.stats.usage &&
+                   c.items[0].usage.logical == 112, "cancel retained group")
+    }
+
+    private static func rankings() throws {
+        let long = String(repeating: "a", count: 225)
+        let child = Script(2, [("small", file(4, 10, 10)), ("more", file(5, 1, 11))])
+        child.afterRead = { usleep(110000) }
+        let root = Script(1, [(long, file(3, 90, 90)), ("b", folder(2))], ["b": child])
+        var observations = [Int64]()
+        let t = Scanner(budget: ScanBudget(detailBytes: 0, shallowBytes: 250)) { _ in root }
+            .scan(base, progress: { value in
+                if let b = value.leaders.first(where: { $0.name == "b" && $0.ongoing }) {
+                    observations.append(b.usage.logical)
+                }
+            })
+        try expect(observations.first == 10 && t.stats.usage.logical == 111, "exclude previous grouped sibling")
+    }
+
+    private static func bulkParity() throws {
+        try fixture { root in
+            let fm = FileManager.default
+            for i in 0..<600 { try Data().write(to: root.appendingPathComponent("name-\(i).bin")) }
+            let file = root.appendingPathComponent("with-fork")
+            try Data(repeating: 0x33, count: 9192).write(to: file)
+            try Data(repeating: 0x55, count: 5100).write(to: URL(fileURLWithPath: file.path + "/..namedfork/rsrc"))
+            try fm.linkItem(at: file, to: root.appendingPathComponent("other-name"))
+            try fm.createSymbolicLink(at: root.appendingPathComponent("loop"), withDestinationURL: root)
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else { throw TestError("open") }
+            defer { close(fd) }
+            let batch = try BulkPage.read(fd)
+            try expect(batch.contains { $0.metadata?.kind == .file } && batch.count < 600, "real bulk page")
+            let fast = Scanner().scan(root)
+            let slow = Scanner { try LocalDirectory($0, bulk: false) }.scan(root)
+            try expect(!fast.partial && !slow.partial && fast.stats.entries == 603 && fast.stats.files == 601,
+                       "all pages accounted")
+            try expect(fast.stats.usage == slow.stats.usage && fast.stats.hardLinks == slow.stats.hardLinks &&
+                       fast.stats.symlinks == slow.stats.symlinks, "resource fork and link parity")
+        }
+    }
+
+    private static func malformedPage() throws {
+        for bad: [UInt32] in [[0], [100,0,0,0,0,0], [32,1,0,0,0,0,UInt32.max,3], [32,1,0,0,0,0,9,4]] {
+            let decoded = bad.withUnsafeBytes { try? BulkPage.decode($0, count: 1) }
+            try expect(decoded == nil, "reject malformed bulk field")
+        }
+    }
+
+    private static func prefetchedReplacement() throws {
+        try fixture { root in
+            let fm = FileManager.default
+            let child = root.appendingPathComponent("branch", isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: false)
+            let cursor = try LocalDirectory(root)
+            guard let name = try cursor.next() else { throw TestError("no child") }
+            let key = try cursor.inspect(name).identity
+            usleep(100000)
+            try fm.moveItem(at: child, to: root.appendingPathComponent("old"))
+            try fm.createSymbolicLink(atPath: child.path, withDestinationPath: root.path)
+            let stale = try? cursor.descend(name, expected: key)
+            try expect(stale == nil, "stale prefetched identity")
+        }
+    }
+
+    private static func cancelBlocked() throws {
+        let pool = PrefetchPool(width: 1)
+        let gate = DispatchSemaphore(value: 0)
+        guard let ticket = pool.submit({
+            gate.wait()
+            throw TestError("unexpected completion")
+        }) else { throw TestError("worker not scheduled") }
+        defer { gate.signal(); pool.stop() }
+        do {
+            _ = try ticket.take(cancelled: { true })
+            throw TestError("ignored cancellation")
+        } catch is CancellationError {}
+    }
+
+    private static func offline() throws {
+        var placeholder = folder(2)
+        placeholder.placeholder = true
+        let root = Script(1, [("cloud", placeholder), ("dir", folder(3)), ("kept", file(7, 8, 222))])
+        let t = Scanner(budget: ScanBudget(maxDepth: 1)) { _ in root }.scan(base)
+        try expect(t.partial && t.stats.issues == 2 && t.stats.errorCounts["Cloud-only folder left offline"] == 1,
+                   "visible cloud issue")
+        try expect(root.opens.isEmpty && t.items[0].usage.logical == 222, "skip provider, continue local file")
+    }
+
+    private static func terminal() throws {
+        let child = Script(2, [("big\u{1B}[2J", file(11, 80, 40000))])
+        let root = Script(1, [("dir", folder(2)), ("small", file(12, 8, 100))], ["dir": child])
+        var state = TerminalState(tree: run(root))
+        for (width, height) in [(120, 40), (60, 20), (10, 3), (0, 0)] {
+            let screen = TerminalScreen(&state, width: width, height: height, palette: TerminalPalette())
+            try expect(screen.lines.count <= height, "fits height")
+            for line in screen.lines {
+                let plain = line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+                try expect(!plain.contains("\u{1B}"), "names cannot inject escapes")
+                try expect(TerminalText.width(plain) <= width || width < 20, "fits width: \(plain)")
+            }
+        }
+        let screen = TerminalScreen(&state, width: 120, height: 40, palette: TerminalPalette(truecolor: false))
+        let chart = screen.chart!
+        // Just right of noon on the inner ring is the largest child.
+        let hit = chart.hit(column: chart.columns / 2 + 1, row: chart.rows / 2 - Int(Double(min(chart.columns, chart.rows * 2)) * 0.12))
+        try expect(hit?.id == state.selected, "chart click finds the largest folder")
+        state.pick(state.selected!)
+        try expect(state.navigation.current == 0, "one click only selects")
+        state.pick(state.picked!)
+        try expect(state.navigation.current != 0, "second click opens")
+        state.back()
+        state.open(state.selected!)
+        try expect(state.ids.count == 1 && state.navigation.canGoBack, "drill in")
+        state.back()
+        try expect(state.navigation.current == 0 && state.cursor == 0, "back")
+    }
+
+    private static func savedScan() throws {
+        let child = Script(2, [("é", file(11, 80, 40000)), ("again", file(11, 80, 40000))])
+        let root = Script(1, [("dir", folder(2)), ("locked", folder(9)), ("small", file(12, 8, 100))], ["dir": child])
+        let tree = run(root)
+        let store = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("scan-\(getpid())")
+        defer { try? FileManager.default.removeItem(at: store) }
+        try SavedScan.save(tree, date: Date(timeIntervalSince1970: 1000), in: store)
+        guard let back = SavedScan.load(tree.root, in: store) else { throw TestError("load failed") }
+        try expect(back.date.timeIntervalSince1970 == 1000 && back.tree.stats.usage == tree.stats.usage
+                   && back.tree.stats.errorCounts == tree.stats.errorCounts && back.tree.issues == tree.issues, "header")
+        try expect(back.tree.items.count == tree.items.count, "count")
+        for (a, b) in zip(tree.items, back.tree.items) {
+            try expect(a.name == b.name && a.parent == b.parent && a.kind == b.kind && a.usage == b.usage
+                       && a.children == b.children && a.logicalOrder == b.logicalOrder && a.problem == b.problem
+                       && a.unfinished == b.unfinished && a.issueCount == b.issueCount, "item \(a.name)")
+        }
+        let path = SavedScan.file(for: tree.root, in: store)
+        let mode = try FileManager.default.attributesOfItem(atPath: path.path)[.posixPermissions] as? Int
+        try expect(mode == 0o600, "private file")
+        try expect(SavedScan.load(URL(fileURLWithPath: "/other"), in: store) == nil, "other folder")
+        let good = try Data(contentsOf: path)
+        for bad in [Data(), good.prefix(good.count / 2), Data(good.reversed())] {
+            try Data(bad).write(to: path)
+            try expect(SavedScan.load(tree.root, in: store) == nil, "damaged file is ignored")
+        }
+    }
+
+    private static func deepSummary() throws {
+        let deep = Script(4, [("x", file(11, 8, 120)), ("y", file(12, 0, 800))])
+        deep.failEnd = true
+        let child = Script(2, [("sub", folder(4)), ("extra", file(13, 4, 300))], ["sub": deep])
+        let root = Script(1, [("a", folder(2)), ("same", file(11, 8, 120)), ("z", folder(5))],
+                          ["a": child, "z": Script(5, [("more", file(14, 9, 21))])])
+        let t = Scanner(budget: ScanBudget(detailBytes: 0, shallowBytes: 185)) { _ in root }.scan(base)
+        try expect(t.stats.issues == 1 && t.items[0].issueCount == 1 && t.stats.hardLinks == 1, "group propagation")
+        try expect(t.stats.usage == Usage(allocated: 10752, logical: 1241), "both totals")
+        for item in t.items where item.kind == .folder {
+            for metric in Measure.allCases {
+                let sum = item.children.reduce(Int64.zero) { $0 + t.items[$1].usage[metric] }
+                try expect(sum == item.usage[metric], "retained child sum")
+            }
+        }
+    }
+}

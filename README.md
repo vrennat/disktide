@@ -1,0 +1,77 @@
+# DiskTide Next
+
+A native, read-only folder and volume explorer for macOS. It uses SwiftUI for the view, AppKit for the window, menus, chooser and Finder integration, and Darwin for filesystem metadata. It has no third-party dependencies.
+
+## Run
+
+Build it first with the Xcode toolchain. It targets macOS 14 or later, and was built and tested on Apple Silicon with Apple Swift 6.4 and macOS 27.2. The app is named DiskTide Next and has its own bundle identifier, so it can run beside the earlier DiskTide that the benchmarks compare against.
+
+```sh
+git clone https://github.com/vrennat/disktide.git
+cd disktide
+./build.sh
+open "DiskTide Next.app"
+```
+
+1. Click **Choose Folder or Volume…** (⌘O). In the chooser, ⇧⌘C shows the computer’s volumes. Select the folder or mounted volume and click **Scan**. **Scan Startup Data** (⌘D) measures the mounted startup Data volume at `/System/Volumes/Data`, including accessible users and applications. The sealed System volume, external disks and other mounts are separate scans.
+2. Watch the five largest root entries measured so far, elapsed time, entry count, bytes, current name, skips and errors. The active branch is marked Scanning and grows as files are measured. Rankings are provisional until the scan ends. The number of entries is unknown at the start, so the spinner has no percentage. **Cancel Scan** (Escape) retains a partial result. macOS can present its own permission prompts. Denied access is reported and requires no change to system settings.
+3. **Allocated** is the default. **Logical** changes the ordering, shares and chart immediately. The info button explains the two measures. **Scan Report** (⌘I) shows exact byte totals for the scanned root, counts of exclusions and any error paths. Select an error to visit the affected entry or summary row. Error counts include grouped entries. The report keeps the first example per displayed row.
+4. The inner ring represents the current folder’s children. Each outer ring adds a level, up to four. Angle represents a share of the current folder. Color matches the first-level row. The light tracks beyond a file have no descendants. Slices below 0.12% are grouped in gray within their parent. The list retains individual entries, including zero-byte and excluded items, until the display budget is reached. Gray wedges for tiny slices are independent of that memory budget.
+5. Hover over a slice or row to inspect it. Click a folder to drill in. Click a file to select it and see exact sizes. Choosing a nested file also opens its containing folder. Use the path buttons or Back (⌘[). A jump across several rings is one Back step. Escape clears a file selection.
+6. Click a row’s magnifying glass to show that item in Finder. The folder button by the title reveals the current folder. ⌘J reveals the selection or current folder. ⌘R rescans the original selection. Paths can become stale if another program moves a file.
+
+## Terminal mode
+
+The same binary runs in a terminal with the same scanner and ring chart, and is just as read-only. It scans the current folder unless you name one.
+
+```sh
+"DiskTide Next.app/Contents/MacOS/DiskTide" --tui ~/Developer
+```
+
+Arrows or `hjkl` move, Return opens a folder, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Click a slice or row once to select it and again to open it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns.
+
+A completed scan is saved in `~/Library/Caches/local.tanner.DiskTide.Next/scans`, readable only by you, and opens at once next time. The header shows its age and `r` scans again. A stopped scan is not saved. The files contain file names, and deleting them is safe. Permission prompts apply to the terminal app, not to DiskTide.
+
+## What is counted
+
+Both views sum **regular files** under the chosen root, including hidden files and package contents. They exclude directory sizes. A folder’s value is the sum of counted descendants. The scan report covers the entire original selection even after drilling down.
+
+| View | Per-file value | Interpretation |
+| --- | --- | --- |
+| Allocated | `st_blocks × 512` bytes | Blocks attributed to the file by the filesystem, in 512-byte units. No independent adjustment for shared extents, extended attributes or filesystem metadata. |
+| Logical | `st_size` bytes | File length, including sparse holes. Compression, sparse regions, cloud placeholders and allocation rounding can all cause differences between the views. |
+
+Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A share divides the row’s bytes by the current folder’s measured bytes in the selected view. Values are rounded for display. A dash denotes a skipped or unknown size, or an undefined share when the total is zero. An actual measured zero displays as 0 B.
+
+- The first regular-file name seen for each device and inode gets the bytes, including when the file has other links outside the selection. Additional hard links point to the first path and add nothing. Enumeration order can change attribution between sibling folders.
+- Local APFS scans read metadata in batches with `getattrlistbulk`. Allocation uses `ATTR_FILE_ALLOCSIZE` in bytes and logical size uses `ATTR_FILE_DATALENGTH`. Compressed or dataless files, missing fields, mount points and exceptional entries fall back to `fstatat` with `AT_SYMLINK_NOFOLLOW`. Other filesystems use the original stream and stat path. An unsupported first batch falls back to a fresh directory stream. A later read failure preserves the accepted pages and reports a partial scan. Directory opens use read-only descriptors and `O_NOFOLLOW`. Each opened child is checked against its observed device and inode. Prefetched folders are checked again by name before use. Symbolic links, repeated directory identities, sockets, FIFOs, device nodes and other special entries contribute no bytes. File data is never opened for scanning.
+- The root establishes the filesystem device. Entries on another `st_dev` are marked as skipped mounts. Scan that volume separately. The startup disk can span multiple APFS volumes. Selecting a specific data folder can cover content excluded when starting at the system root. Separate scans have independent identity tables and should not be added together.
+- A completed scan can have intentional exclusions. Errors, interrupted enumeration, invalid names, unreadable directories, cancellation, an overflow or the entry cap produce a visible partial scan. Retained bytes describe the entries actually measured. No bytes are inferred for missing entries.
+
+**These totals cannot predict space freed.** APFS clones have distinct inodes but can share physical extents. Per-file block counts can attribute the same storage to several files. Other hard links or snapshots may retain blocks when a name disappears. Snapshots outside the visible tree, filesystem overhead and other volumes sharing an APFS container affect free space. Finder and Disk Utility can also account differently for purgeable space. DiskTide does not enumerate snapshots, calculate exclusive extents or estimate reclaimable bytes.
+
+## Limits and privacy
+
+- The scanner keeps no disk index. The old 1.5-million-entry stop has been removed. A paged tree accounts for 288 MiB of detailed rows and reserves a further 16 MiB for shallow rows. These are accounting budgets, not RSS limits. Once space runs low, smaller records can still fit. Other entries share a **Summarized entries** row under their retained ancestor. These rows include measured bytes, skipped entries and error counts. No sizes are extrapolated. The chart, shares and totals still use both exact file measures.
+- Select a summary row and choose **Scan This Folder** to start a new scan of its parent, replacing the current result. At the root use **Choose…** to select a smaller folder. A fresh scan has its own hard-link attribution. Finder actions for summaries reveal their real containing folder.
+- An independent, sharded index stores full inode keys even for grouped entries, including files first seen with just one link. It has a 272 MiB capacity budget. If it fills the scan visibly stops with partial totals. It never forgets identities to continue counting. The active path is limited to 512 open levels. Exhausted descriptors or deeper paths are reported as errors. Arrays, strings, allocator overhead, prefetch pages, sorting and the UI also use memory.
+- APFS prefetch uses six serial dispatch queues and at most 144 outstanding opens or results. Only the ordered traversal changes the totals. Cancelling interrupts waits for prefetched folders. A system call already in the kernel or sorting retained entries may delay completion. Dataless directories are left offline and reported as errors. Filesystem providers can delay even metadata requests.
+- Scans walk a live filesystem. Files may change, disappear or reuse an inode during a scan. Totals are not an atomic snapshot. The scanner relies on the filesystem reporting stable device and inode numbers.
+- The app has no file-removal or editing actions. The window app stores no scan database. Terminal mode saves its last complete scan of each folder. Neither sends telemetry. Showing a path in Finder is an explicit user action. macOS manages its own chooser, privacy and window state.
+
+## Build and verify locally
+
+Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
+
+```sh
+./test.sh       # 25 core tests with small real fixtures and scripted errors
+./build.sh      # optimized app for the current Mac architecture
+./smoke.sh      # direct and Launch Services launches in the background
+./preview.sh    # offscreen view checks and four PNGs under .build/previews
+```
+
+The builder updates only this project’s own output. Keep `.build/created-next-bundle` alongside an existing app for in-place rebuilds. The module cache is disposable. The staged app must pass strict signature verification. Documents file providers can attach `com.apple.FinderInfo` to the visible app afterward. This can make `codesign --verify --strict` reject the extra metadata. The visible copy is checked with normal signature verification and a Launch Services smoke test. The build is local and is neither Developer ID signed nor notarized.
+
+The tests cover sparse lengths and allocation, link loops, a replaced directory, hard-link attribution across branches and changing link counts, a FIFO, device boundaries, failed opens and interrupted reads, cancellation at three stages, partial totals, sorted navigation, chart geometry and overflow. Test code creates and cleans only its own synthetic fixtures. The smoke test scans the app’s own bundle and exits. The preview test checks the chooser configuration and captures Finder handoff URLs with a recording substitute. It leaves other windows alone.
+
+Live clicks in the chooser, actual Finder selection, OS privacy prompts, remote filesystems and physical APFS clone or snapshot behavior were not exercised. Device boundaries and permission errors have deterministic synthetic tests. See [performance measurements](Benchmarks/RESULTS.md) for real traversal scope and access gaps. The preview images use synthetic files and a scripted progress state.
