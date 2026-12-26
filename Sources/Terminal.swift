@@ -32,61 +32,6 @@ private final class ScanJob: @unchecked Sendable {
     var snapshot: (ProgressInfo, DiskTree?) { locked { (progress, result) } }
 }
 
-private enum Key: Equatable {
-    case up, down, left, right, pageUp, pageDown, home, end, enter, escape
-    case click(column: Int, row: Int)
-    case wheel(Int)
-    case char(Character)
-}
-
-private func keys(_ bytes: [UInt8]) -> [Key] {
-    var result = [Key]()
-    var i = 0
-    while i < bytes.count {
-        let byte = bytes[i]
-        i += 1
-        if byte == 27 {
-            guard i < bytes.count, bytes[i] == UInt8(ascii: "[") || bytes[i] == UInt8(ascii: "O") else {
-                result.append(.escape)
-                continue
-            }
-            i += 1
-            var body = ""
-            while i < bytes.count {
-                let c = bytes[i]
-                i += 1
-                body.append(Character(UnicodeScalar(c)))
-                if (0x40...0x7E).contains(c) { break }
-            }
-            switch body {
-            case "A": result.append(.up)
-            case "B": result.append(.down)
-            case "C": result.append(.right)
-            case "D": result.append(.left)
-            case "H", "1~": result.append(.home)
-            case "F", "4~": result.append(.end)
-            case "5~": result.append(.pageUp)
-            case "6~": result.append(.pageDown)
-            default:
-                // SGR mouse: <button;column;row followed by M (press).
-                guard body.hasPrefix("<"), body.hasSuffix("M") else { continue }
-                let parts = body.dropFirst().dropLast().split(separator: ";").compactMap { Int($0) }
-                guard parts.count == 3 else { continue }
-                if parts[0] == 0 { result.append(.click(column: parts[1] - 1, row: parts[2] - 1)) }
-                if parts[0] == 64 { result.append(.wheel(-3)) }
-                if parts[0] == 65 { result.append(.wheel(3)) }
-            }
-        } else if byte == 13 || byte == 10 {
-            result.append(.enter)
-        } else if byte == 127 || byte == 8 {
-            result.append(.left)
-        } else {
-            result.append(.char(Character(UnicodeScalar(byte))))
-        }
-    }
-    return result
-}
-
 private func emit(_ text: String) {
     var bytes = Array(text.utf8)[...]
     while !bytes.isEmpty {
@@ -127,9 +72,11 @@ enum Terminal {
         var raw = saved
         cfmakeraw(&raw)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
-        emit("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1006h")
+        // 1003 adds motion with no button held, which is what makes hover work.
+        // A terminal without it still has clicks from 1000.
+        emit("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1003h\u{1B}[?1006h")
         defer {
-            emit("\u{1B}[?1006l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
+            emit("\u{1B}[?1006l\u{1B}[?1003l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved)
         }
         loop(url)
@@ -153,6 +100,9 @@ enum Terminal {
         var status: String?
         var spin = 0
         var seen = (entries: -1, at: ContinuousClock.now)
+        var painted = ContinuousClock.now - .seconds(1)
+        var parser = KeyParser()
+        var pointer: (column: Int, row: Int)?   // Nil once the keyboard takes over.
 
         while terminationSignal == 0 {
             var window = winsize()
@@ -175,7 +125,9 @@ enum Terminal {
                     status = result.end == .complete ? nil : "Scan stopped early. Sizes are partial."
                     if let path = result.stuckOn { status = "Stopped. macOS never opened \(path) (check its permission)" }
                     dirty = true
-                } else {
+                } else if ContinuousClock.now - painted > .milliseconds(80) {
+                    // Pointer motion wakes the loop far more often than this.
+                    painted = .now
                     spin += 1
                     if progress.entries != seen.entries { seen = (progress.entries, .now) }
                     let stalled = ContinuousClock.now - seen.at > .seconds(5)
@@ -196,7 +148,7 @@ enum Terminal {
             }
             if dirty, job == nil, var current = state {
                 let next = TerminalScreen(&current, width: size.0, height: size.1, palette: palette, status: status,
-                                          age: savedAt.map { TerminalText.age(since: $0) })
+                                          age: savedAt.map { TerminalText.age(since: $0) }, pointer: pointer)
                 state = current
                 screen = next
                 paint(next.lines)
@@ -204,11 +156,16 @@ enum Terminal {
             }
 
             var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            guard poll(&waiting, 1, 100) > 0 else { continue }
-            var buffer = [UInt8](repeating: 0, count: 256)
-            let count = read(STDIN_FILENO, &buffer, buffer.count)
-            if count <= 0 { return }
-            for key in keys(Array(buffer[0..<count])) {
+            var input = [Key]()
+            if poll(&waiting, 1, parser.waiting ? 25 : 100) > 0 {
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                let count = read(STDIN_FILENO, &buffer, buffer.count)
+                if count <= 0 { return }
+                input = parser.feed(Array(buffer[0..<count]))
+            } else {
+                input = parser.flush()
+            }
+            for key in input {
                 if key == .char("q") || key == .char("\u{3}") {
                     job?.cancel()
                     return
@@ -218,13 +175,22 @@ enum Terminal {
                     continue
                 }
                 guard var current = state else { continue }
+                switch key {
+                case .hover(let column, let row):
+                    pointer = (column, row)
+                    // Most motion stays on one target and needs no new frame.
+                    if let screen, screen.layout.target(column: column, row: row) != screen.hover { dirty = true }
+                    continue
+                case .click(let column, let row), .wheel(_, let column, let row): pointer = (column, row)
+                default: pointer = nil
+                }
                 status = nil
                 dirty = true
                 let page = max(1, size.1 - 5)
                 switch key {
                 case .up, .char("k"): current.move(-1)
                 case .down, .char("j"): current.move(1)
-                case .wheel(let delta): current.move(delta)
+                case .wheel(let delta, _, _): current.move(delta)
                 case .pageUp: current.move(-page)
                 case .pageDown: current.move(page)
                 case .home, .char("g"): current.move(-current.ids.count)
@@ -246,33 +212,12 @@ enum Terminal {
                     NSWorkspace.shared.activateFileViewerSelecting([target])
                     status = "Shown in Finder"
                 case .click(let column, let row):
-                    click(&current, screen, column, row)
+                    if let target = screen?.layout.target(column: column, row: row) { current.click(target) }
                 default: break
                 }
                 state = current
             }
         }
         job?.cancel()
-    }
-
-    private static func click(_ state: inout TerminalState, _ screen: TerminalScreen?,
-                              _ column: Int, _ row: Int) {
-        guard let screen else { return }
-        if let chart = screen.chart, column < chart.columns {
-            if let sector = chart.hit(column: column, row: row - TerminalScreen.top) {
-                state.pick(sector.id)
-                return
-            }
-            // The hole in the middle goes back up.
-            let x = Double(column) - Double(chart.columns) / 2
-            let y = Double(row - TerminalScreen.top) * 2 - Double(chart.rows)
-            if hypot(x, y) < Double(min(chart.columns, chart.rows * 2)) / 2 * Rings.hole { state.back() }
-        } else if screen.listRows.contains(row), column >= screen.listColumn {
-            let index = state.scroll + row - TerminalScreen.top
-            guard state.ids.indices.contains(index) else { return }
-            // Click selects; a second click on the selection opens it.
-            if state.cursor == index && state.picked == nil { state.open(state.ids[index]) }
-            else { state.move(index - state.cursor) }
-        }
     }
 }

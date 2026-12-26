@@ -28,7 +28,7 @@ The same binary runs in a terminal with the same scanner and ring chart, and is 
 "DiskTide Next.app/Contents/MacOS/DiskTide" --tui ~/Developer
 ```
 
-Arrows or `hjkl` move, Return opens a folder, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Click a slice or row once to select it and again to open it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns.
+Arrows or `hjkl` move, Return opens a folder, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Hover over a slice or row to see its name, size and share without moving the selection. Click it once to select it and again to open it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns. Hover needs a terminal that reports pointer motion (mode 1003). Without it, clicks and keys still work.
 
 A completed scan is saved in `~/Library/Caches/local.tanner.DiskTide.Next/scans`, readable only by you, and opens at once next time. The header shows its age and `r` scans again. A stopped scan is not saved. The files contain file names, and deleting them is safe. Permission prompts apply to the terminal app, not to DiskTide.
 
@@ -64,7 +64,7 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
 
 ```sh
-./test.sh       # 25 core tests with small real fixtures and scripted errors
+./test.sh       # 27 core tests with small real fixtures and scripted errors
 ./build.sh      # optimized app for the current Mac architecture
 ./smoke.sh      # direct and Launch Services launches in the background
 ./preview.sh    # offscreen view checks and four PNGs under .build/previews

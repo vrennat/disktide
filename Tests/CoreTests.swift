@@ -83,6 +83,8 @@ private func run(_ root: Script, limit: Int = Int.max,
             ("cancel while waiting on a blocked worker", cancelBlocked),
             ("prefetched name replaced before consumption", prefetchedReplacement),
             ("terminal layout, hit testing, navigation and hostile names", terminal),
+            ("terminal input split at every byte", terminalInput),
+            ("terminal hover previews without selecting and agrees with clicks", terminalHover),
             ("saved scan round trip and damaged files", savedScan)
         ]
         var failuresSeen = 0
@@ -397,7 +399,7 @@ private func run(_ root: Script, limit: Int = Int.max,
             }
         }
         let screen = TerminalScreen(&state, width: 120, height: 40, palette: TerminalPalette(truecolor: false))
-        let chart = screen.chart!
+        let chart = screen.layout.chart!
         // Just right of noon on the inner ring is the largest child.
         let hit = chart.hit(column: chart.columns / 2 + 1, row: chart.rows / 2 - Int(Double(min(chart.columns, chart.rows * 2)) * 0.12))
         try expect(hit?.id == state.selected, "chart click finds the largest folder")
@@ -410,6 +412,94 @@ private func run(_ root: Script, limit: Int = Int.max,
         try expect(state.ids.count == 1 && state.navigation.canGoBack, "drill in")
         state.back()
         try expect(state.navigation.current == 0 && state.cursor == 0, "back")
+    }
+
+    private static func terminalInput() throws {
+        // Motion, press, release, wheel, arrow, letter.
+        let bytes = Array("\u{1B}[<35;10;20M\u{1B}[<0;10;20M\u{1B}[<0;10;20m\u{1B}[<65;3;4M\u{1B}[Aj".utf8)
+        let wanted: [Key] = [.hover(column: 9, row: 19), .click(column: 9, row: 19),
+                             .wheel(3, column: 2, row: 3), .up, .char("j")]
+        for cut in 0...bytes.count {
+            var parser = KeyParser()
+            let got = parser.feed(Array(bytes[..<cut])) + parser.feed(Array(bytes[cut...]))
+            try expect(got == wanted && !parser.waiting, "split at \(cut): \(got)")
+        }
+        var parser = KeyParser()
+        try expect(parser.feed([27]).isEmpty && parser.waiting && parser.flush() == [.escape], "lone escape")
+        try expect(!parser.waiting && parser.flush().isEmpty, "escape fires once")
+        try expect(parser.feed([27, 27]) == [.escape] && parser.flush() == [.escape], "double escape")
+        // The kernel drops input when its queue is full, cutting a sequence short.
+        try expect(parser.feed(Array("\u{1B}[<35;1\u{1B}[<32;5;6M".utf8)) == [.hover(column: 4, row: 5)], "resync")
+        try expect(parser.feed(Array("\u{1B}[<35;1M\u{1B}[<2;5;6M".utf8)).isEmpty, "malformed or unused")
+    }
+
+    private static func terminalHover() throws {
+        let child = Script(2, [("big", file(11, 80, 40000)), ("crumb", file(15, 0, 1))])
+        let root = Script(1, [("dir", folder(2)), ("mid", folder(3)), ("small", file(12, 8, 100))],
+                          ["dir": child, "mid": Script(3, [("inner", file(13, 40, 9000))])])
+        var state = TerminalState(tree: run(root))
+        let palette = TerminalPalette()
+        func screen(_ pointer: (column: Int, row: Int)?, status: String? = nil) -> TerminalScreen {
+            TerminalScreen(&state, width: 120, height: 40, palette: palette, status: status, pointer: pointer)
+        }
+        func plain(_ line: String) -> String {
+            line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        }
+        let idle = screen(nil)
+        let tree = state.tree
+        try expect(idle.hover == nil && screen((0, 0)).lines == idle.lines, "nothing under the header")
+
+        // Every cell: the frame drawn there reports the target that a click would get.
+        var kinds = Set<String>()
+        for row in 0..<40 {
+            for column in stride(from: 0, to: 120, by: 3) {
+                guard let target = idle.layout.target(column: column, row: row) else { continue }
+                let over = screen((column, row))
+                try expect(over.hover == target && over.lines.count == idle.lines.count, "target \(column),\(row)")
+                try expect(state.cursor == 0 && state.picked == nil && state.navigation.current == 0, "hover selects nothing")
+                switch target {
+                case .slice(let sector) where !sector.grouped:
+                    kinds.insert("slice \(sector.level)")
+                    try expect(plain(over.lines[38]).contains(tree.items[sector.id].name), "slice detail")
+                    try expect(over.lines != idle.lines, "slice shows")
+                case .slice: kinds.insert("grouped")
+                case .row(let id):
+                    kinds.insert("row")
+                    try expect(plain(over.lines[38]).hasPrefix(tree.items[id].name), "row detail")
+                case .hole:
+                    kinds.insert("hole")
+                    try expect(over.lines == idle.lines, "nowhere to go back to")
+                }
+            }
+        }
+        try expect(kinds.isSuperset(of: ["slice 0", "slice 1", "row", "hole"]), "covered \(kinds)")
+
+        // A status message survives hover and returns afterwards.
+        let list = idle.layout.listColumn + 4
+        try expect(!plain(screen((list, 3), status: "Shown").lines[38]).contains("Shown"), "hover first")
+        try expect(plain(screen(nil, status: "Shown").lines[38]).hasPrefix("Shown"), "status returns")
+
+        // Clicking what is hovered selects, says so, then opens.
+        let second = TerminalLayout.top + 1
+        let target = screen((list, second)).hover!
+        try expect(!state.opens(target), "first click selects")
+        state.click(target)
+        try expect(state.cursor == 1 && state.opens(target), "selected")
+        try expect(screen((list, second)).lines.contains { plain($0).contains("click to open") }, "says it opens")
+        state.click(target)
+        try expect(state.navigation.current == tree.items[0].children[1], "opened")
+
+        // The same resting pointer now previews the new folder, and the hole goes back.
+        try expect(screen((list, TerminalLayout.top)).hover == .row(state.ids[0]), "no stale target")
+        let middle = (column: idle.layout.chart!.columns / 2, row: TerminalLayout.top + idle.layout.chart!.rows / 2)
+        let hole = screen(middle)
+        try expect(hole.hover == .hole && hole.lines.contains { plain($0).contains("click to go back") }, "hole")
+        state.click(.hole)
+        try expect(state.navigation.current == 0, "back")
+
+        // Narrow windows have no chart but still hover rows.
+        let narrow = TerminalScreen(&state, width: 60, height: 20, palette: palette, pointer: (5, 3))
+        try expect(narrow.layout.chart == nil && narrow.hover == .row(state.ids[1]), "narrow")
     }
 
     private static func savedScan() throws {
