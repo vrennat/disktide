@@ -14,13 +14,12 @@ struct Sector: Equatable {
 struct Rings {
     static let levels = 4
     static let hole = 0.39
+    static let smallest = 0.0012   // Shares below this are grouped in gray.
     private(set) var depth = 1
     var width: Double { (1 - Self.hole) / Double(depth) }
     private(set) var sectors = [Sector]()
-    private var smallest = 0.0012   // Shares below this are grouped in gray.
 
-    init(tree: DiskTree, focus: Int, measure: Measure, smallest: Double = 0.0012) {
-        self.smallest = smallest
+    init(tree: DiskTree, focus: Int, measure: Measure) {
         let total = Double(tree.items[focus].usage[measure])
         guard total > 0 else { return }
         append(tree, focus, measure, total, 0, 0, nil, nil)
@@ -39,7 +38,7 @@ struct Rings {
             let span = size / total
             // The remaining sorted children are all sub-pixel at normal sizes.
             // Show them as a neutral segment. Their rows stay individually available.
-            if span < smallest {
+            if span < Self.smallest {
                 if last > angle {
                     sectors.append(Sector(id: parent, branch: rootChild ?? parent, rank: -1,
                                           level: level, start: angle, end: last, grouped: true))

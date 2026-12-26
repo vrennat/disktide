@@ -75,9 +75,9 @@ struct KeyParser {
         default:
             // SGR mouse: <button;column;row followed by M (press or motion).
             guard body.hasPrefix("<"), body.hasSuffix("M") else { return nil }
-            let parts = body.dropFirst().dropLast().split(separator: ";").compactMap { Int($0) }
+            let parts = body.dropFirst().dropLast().split(separator: ";").compactMap { UInt16($0) }
             guard parts.count == 3 else { return nil }
-            let column = parts[1] - 1, row = parts[2] - 1
+            let column = Int(parts[1]) - 1, row = Int(parts[2]) - 1
             switch parts[0] {
             case 0: return .click(column: column, row: row)
             case 32..<64: return .hover(column: column, row: row)   // With or without a button held.

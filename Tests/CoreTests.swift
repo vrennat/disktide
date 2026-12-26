@@ -5,9 +5,9 @@ private struct TestError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { self.errorDescription = message }
 }
-private func expect(_ ok: @autoclosure () -> Bool, _ message: String,
+private func expect(_ ok: @autoclosure () throws -> Bool, _ message: String,
                     file: StaticString = #fileID, line: UInt = #line) throws {
-    if !ok() { throw TestError("\(file):\(line) — \(message)") }
+    if try !ok() { throw TestError("\(file):\(line) — \(message)") }
 }
 
 private func folder(_ inode: UInt64, device: Int32 = 7) -> Metadata {
@@ -84,6 +84,8 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("terminal layout, hit testing, navigation and hostile names", terminal),
             ("terminal input split at every byte", terminalInput),
             ("terminal hover previews without selecting and agrees with clicks", terminalHover),
+            ("terminal chart matches the window's grouping and rests in full color", terminalColors),
+            ("terminal status and title", terminalStatus),
             ("saved scan round trip and damaged files", savedScan)
         ]
         var failuresSeen = 0
@@ -426,6 +428,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         // The kernel drops input when its queue is full, cutting a sequence short.
         try expect(parser.feed(Array("\u{1B}[<35;1\u{1B}[<32;5;6M".utf8)) == [.hover(column: 4, row: 5)], "resync")
         try expect(parser.feed(Array("\u{1B}[<35;1M\u{1B}[<2;5;6M".utf8)).isEmpty, "malformed or unused")
+        try expect(parser.feed(Array("\u{1B}[<0;-9223372036854775808;1M\u{1B}[<0;99999999;1M".utf8)).isEmpty, "absurd cells")
     }
 
     private static func terminalHover() throws {
@@ -515,6 +518,48 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         try expect(narrow.layout.chart == nil && narrow.hover == .row(state.ids[1]), "narrow")
     }
 
+    private static func terminalColors() throws {
+        let root = Script(1, [("large", file(2, 6000, 6000)), ("mid", file(3, 3970, 3970)), ("thin", file(4, 30, 30))])
+        var state = TerminalState(tree: run(root))
+        let palette = TerminalPalette()
+        // The second slice, at its own brightness and faded.
+        let full = palette.code(TerminalPalette.shade(BranchColors.shades[1], 0.84))
+        let faded = palette.code(TerminalPalette.shade(BranchColors.shades[1], 0.84 * 0.65))
+        func chart(_ pointer: (column: Int, row: Int)?) -> (String, TerminalScreen) {
+            let screen = TerminalScreen(&state, width: 160, height: 60, palette: palette, pointer: pointer)
+            return (screen.lines.map { String($0.prefix { $0 != "■" }) }.joined()
+                .replacingOccurrences(of: "[48;2", with: "[38;2"), screen)
+        }
+        let (idle, screen) = chart(nil)
+        try expect(idle.contains(full) && !idle.contains(faded), "full color at rest")
+        try expect(screen.layout.chart!.rings.sectors == Rings(tree: state.tree, focus: 0, measure: .allocated).sectors
+                   && screen.layout.chart!.sector(3) != nil, "a 0.3% slice is drawn, as in the window")
+        let (over, _) = chart((screen.layout.listColumn + 3, TerminalLayout.top))
+        try expect(over.contains(faded) && !over.contains(full), "pointing at a row fades the others")
+        state.move(1)
+        try expect(!chart(nil).0.contains(faded), "arrow keys fade nothing")
+    }
+
+    private static func terminalStatus() throws {
+        try expect(ProgramStatus.idle.sequence == "\u{1B}]7501;state=idle:app=disktide\u{1B}\\", "idle")
+        try expect(ProgramStatus.clear.sequence.contains("state=clear"), "clear")
+        func message(_ status: ProgramStatus) throws -> String {
+            let body = status.sequence.dropFirst("\u{1B}]7501;".count).dropLast(2)
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.,+/=-:")
+            try expect(body.unicodeScalars.allSatisfy(allowed.contains) && status.sequence.utf8.count < 4096, "protocol syntax")
+            guard let field = body.split(separator: ":").first(where: { $0.hasPrefix("msg=") }),
+                  let data = Data(base64Encoded: String(field.dropFirst(4))) else { throw TestError("no message") }
+            try expect(data.count <= 2048, "protocol length")
+            return String(decoding: data, as: UTF8.self)
+        }
+        try expect(try message(.working("Scanning /é;:x")) == "Scanning /é;:x", "round trip")
+        try expect(try message(.error("bad\u{1B}]0;x\u{7}\nname")) == "bad?]0;x??name", "no control characters")
+        _ = try message(.done(String(repeating: "👨‍👩‍👧", count: 900)))
+        try expect(TerminalTitle.sequence("/Users/me/a\u{7}b", home: "/Users/me") == "\u{1B}]2;DiskTide ~/a?b\u{1B}\\", "title")
+        try expect(TerminalTitle.sequence("/Users/me", home: "/Users/me").contains("DiskTide ~\u{1B}"), "home")
+        try expect(TerminalTitle.sequence("/Users/median", home: "/Users/me").contains("/Users/median"), "not under home")
+    }
+
     private static func savedScan() throws {
         let child = Script(2, [("é", file(11, 80, 40000)), ("again", file(11, 80, 40000))])
         let root = Script(1, [("dir", folder(2)), ("locked", folder(9)), ("small", file(12, 8, 100))], ["dir": child])
@@ -535,6 +580,11 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         let mode = try FileManager.default.attributesOfItem(atPath: path.path)[.posixPermissions] as? Int
         try expect(mode == 0o600, "private file")
         try expect(SavedScan.load(URL(fileURLWithPath: "/other"), in: store) == nil, "other folder")
+        for seconds in [Double.nan, .infinity, -1, 1e300] {
+            try SavedScan.save(tree, date: Date(timeIntervalSince1970: seconds), in: store)
+            try expect(SavedScan.load(tree.root, in: store) == nil, "impossible date \(seconds)")
+        }
+        try SavedScan.save(tree, date: Date(timeIntervalSince1970: 1000), in: store)
         let good = try Data(contentsOf: path)
         for bad in [Data(), good.prefix(good.count / 2), Data(good.reversed())] {
             try Data(bad).write(to: path)

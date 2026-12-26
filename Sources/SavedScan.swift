@@ -83,7 +83,8 @@ struct SavedScan: Sendable {
 
     private static func decode(_ input: inout Reader, _ root: URL) throws -> SavedScan {
         guard try input.number(UInt32.self) == magic, try input.string() == root.path else { throw Damaged() }
-        let date = Date(timeIntervalSince1970: Double(bitPattern: try input.number(UInt64.self)))
+        let seconds = Double(bitPattern: try input.number(UInt64.self))
+        guard (0..<1e11).contains(seconds) else { throw Damaged() }
         var s = ProgressInfo()
         s.grouped = try input.int(); s.entries = try input.int(); s.files = try input.int()
         s.folders = try input.int(); s.hardLinks = try input.int(); s.revisited = try input.int()
@@ -139,7 +140,7 @@ struct SavedScan: Sendable {
         }
         guard total > 0, issues.allSatisfy({ (0..<total).contains($0) }) else { throw Damaged() }
         return SavedScan(tree: DiskTree(root: root, items: items, stats: s, end: .complete, issues: issues),
-                         date: date)
+                         date: Date(timeIntervalSince1970: seconds))
     }
 
     private struct Damaged: Error {}

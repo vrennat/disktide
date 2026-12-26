@@ -170,7 +170,7 @@ struct TerminalChart {
 
     func sector(_ id: Int) -> Sector? { rings.sectors.first { !$0.grouped && $0.id == id } }
 
-    func lines(highlight focused: Sector?, palette: TerminalPalette, label: [String]) -> [String] {
+    func lines(highlight focused: Sector?, dim: Bool, palette: TerminalPalette, label: [String]) -> [String] {
         func color(_ px: Int, _ py: Int) -> UInt32? {
             guard let (order, sector) = find(px: px, py: py) else { return nil }
             let base = sector.rank < 0 ? TerminalPalette.gray
@@ -178,7 +178,7 @@ struct TerminalChart {
             var factor = (1.0 - Double(sector.level) * 0.09) * (order % 2 == 0 ? 1.0 : 0.84)
             if let focused {
                 if sector == focused { factor = 1.4 }
-                else if sector.branch != focused.branch { factor *= 0.65 }
+                else if dim && sector.branch != focused.branch { factor *= 0.65 }
             }
             return TerminalPalette.shade(base, factor)
         }
@@ -265,8 +265,7 @@ struct TerminalScreen {
         let chartWidth = width >= 72 && body >= 8 ? min(width * 55 / 100, body * 2) : 0
         let chart = chartWidth > 0
             ? TerminalChart(columns: chartWidth, rows: body,
-                            // Slivers under about a pixel only add noise.
-                            rings: Rings(tree: tree, focus: focus, measure: state.measure, smallest: 0.006))
+                            rings: Rings(tree: tree, focus: focus, measure: state.measure))
             : nil
         let listColumn = chart == nil ? 0 : chartWidth + 2
         let listWidth = max(0, width - listColumn)
@@ -315,7 +314,9 @@ struct TerminalScreen {
         case .hole? where state.navigation.canGoBack: label.append("click to go back")
         case .hole?, nil: break
         }
-        let drawn = chart?.lines(highlight: highlight, palette: palette, label: label.map(TerminalText.clean)) ?? []
+        // A row is always selected, so only pointing at something fades the rest.
+        let drawn = chart?.lines(highlight: highlight, dim: hoverDetail != nil || picked != nil, palette: palette,
+                                 label: label.map(TerminalText.clean)) ?? []
 
         var lines = [
             "\u{1B}[1m" + TerminalText.fit(tree.url(focus).path, width) + "\u{1B}[0m",
@@ -336,7 +337,7 @@ struct TerminalScreen {
                     + (item.issueCount > 0 || item.unfinished ? " !" : "")
                 let shown = size(item)
                 let numbers = TerminalText.fit(shown.share, 6, right: true) + TerminalText.fit(shown.bytes, 9, right: true)
-                let small = bytes == 0 || Double(bytes) < Double(total) * 0.0012
+                let small = bytes == 0 || Double(bytes) < Double(total) * Rings.smallest
                 let color = small ? TerminalPalette.gray : BranchColors.shades[index % BranchColors.shades.count]
                 let dot = palette.code(color) + "■\u{1B}[0m "
                 let text = TerminalText.fit(name, listWidth - 2 - 15) + numbers

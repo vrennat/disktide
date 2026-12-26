@@ -55,8 +55,11 @@ enum Terminal {
             fputs("usage: DiskTide --tui [folder]\n", stderr)
             return 2
         }
-        let path = arguments.first ?? FileManager.default.currentDirectoryPath
-        let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        // The scanner never follows links, so follow one given as the folder.
+        let given = arguments.first ?? FileManager.default.currentDirectoryPath
+        let resolved = realpath(given, nil)
+        defer { free(resolved) }
+        let url = URL(fileURLWithPath: resolved.map { String(cString: $0) } ?? given, isDirectory: true)
         var directory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
             fputs("DiskTide: not a folder: \(TerminalText.clean(url.path))\n", stderr)
@@ -74,8 +77,9 @@ enum Terminal {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
         // 1003 adds motion with no button held, which is what makes hover work.
         // A terminal without it still has clicks from 1000.
-        emit("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1003h\u{1B}[?1006h")
+        emit("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?1000h\u{1B}[?1003h\u{1B}[?1006h" + TerminalTitle.save)
         defer {
+            emit(ProgramStatus.clear.sequence + TerminalTitle.restore)
             emit("\u{1B}[?1006l\u{1B}[?1003l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved)
         }
@@ -103,6 +107,12 @@ enum Terminal {
         var painted = ContinuousClock.now - .seconds(1)
         var parser = KeyParser()
         var pointer: (column: Int, row: Int)?   // Nil once the keyboard takes over.
+        var reported: ProgramStatus?
+        var titled = root.path
+        emit(TerminalTitle.sequence(titled))
+        func report(_ status: ProgramStatus) {
+            if status != reported { emit(status.sequence); reported = status }
+        }
 
         while terminationSignal == 0 {
             var window = winsize()
@@ -116,8 +126,9 @@ enum Terminal {
                     job = nil
                     state = TerminalState(tree: result, measure: measure)
                     savedAt = nil
-                    // A stopped scan never replaces a complete one.
-                    if result.end == .complete {
+                    // Only a scan that opened its folder and finished replaces a saved one.
+                    let failure = result.items[0].problem
+                    if result.end == .complete && failure == nil {
                         DispatchQueue.global(qos: .utility).async(group: saves) {
                             try? SavedScan.save(result)
                         }
@@ -125,12 +136,17 @@ enum Terminal {
                     status = result.end == .complete ? nil : "Scan stopped early. Sizes are partial."
                     if let path = result.stuckOn { status = "Stopped. macOS never opened \(path) (check its permission)" }
                     dirty = true
+                    let name = result.items[0].name
+                    report(result.end != .complete ? .idle : failure.map { .error("\(name): \($0)") }
+                           ?? .done("\(name) · \(ByteText.short(result.stats.usage[measure]))"))
                 } else if ContinuousClock.now - painted > .milliseconds(80) {
                     // Pointer motion wakes the loop far more often than this.
                     painted = .now
                     spin += 1
                     if progress.entries != seen.entries { seen = (progress.entries, .now) }
                     let stalled = ContinuousClock.now - seen.at > .seconds(5)
+                    report(stalled ? .blocked("A folder is not responding. macOS may be asking for permission.")
+                           : .working("Scanning \(root.path)"))
                     var lines = [
                         "\u{1B}[1m" + TerminalText.fit("Scanning \(root.path)", size.0) + "\u{1B}[0m",
                         TerminalText.fit("\(["|", "/", "-", "\\"][spin % 4]) \(progress.entries.formatted()) entries · "
@@ -153,6 +169,9 @@ enum Terminal {
                 screen = next
                 paint(next.lines)
                 dirty = false
+                let folder = current.tree.url(current.navigation.current).path
+                if folder != titled { emit(TerminalTitle.sequence(folder)); titled = folder }
+                if reported == nil { report(.idle) }   // Opened from a saved scan.
             }
 
             var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
@@ -175,6 +194,7 @@ enum Terminal {
                     continue
                 }
                 guard var current = state else { continue }
+                report(.idle)   // The result has been seen.
                 switch key {
                 case .hover(let column, let row):
                     pointer = (column, row)

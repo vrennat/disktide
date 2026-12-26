@@ -124,7 +124,7 @@ private struct ContentRow: View {
         let bytes = item.usage[measure]
         let failed = item.issueCount > 0 || item.unfinished
         let noValue = item.kind.excluded || (failed && bytes == 0)
-        let color: Color = bytes == 0 || Double(bytes) < Double(total) * 0.0012 ? .secondary : .branch(rank)
+        let color: Color = bytes == 0 || Double(bytes) < Double(total) * Rings.smallest ? .secondary : .branch(rank)
         let label = tree.detail(id)
         HStack(spacing: 10) {
             Button(action: visit) {
