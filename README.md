@@ -4,7 +4,9 @@ A native, read-only folder and volume explorer for macOS. It uses SwiftUI for th
 
 ## Run
 
-Build it first with the Xcode toolchain. It targets macOS 14 or later, and was built and tested on Apple Silicon with Apple Swift 6.4 and macOS 27.2. The app is named DiskTide Next and has its own bundle identifier, so it can run beside the earlier DiskTide that the benchmarks compare against.
+Download the zip from [Releases](https://github.com/vrennat/disktide/releases), unzip it and move **DiskTide Next.app** to Applications. Releases are for Apple silicon and macOS 14 or later, signed and notarized.
+
+Or build it with the Xcode toolchain. It was built and tested on Apple silicon with Apple Swift 6.4 and macOS 27.2. The app is named DiskTide Next and has its own bundle identifier, so it can run beside the earlier DiskTide that the benchmarks compare against.
 
 ```sh
 git clone https://github.com/vrennat/disktide.git
@@ -25,10 +27,13 @@ open "DiskTide Next.app"
 The same binary runs in a terminal with the same scanner and ring chart, and is just as read-only. It scans the current folder unless you name one.
 
 ```sh
-"DiskTide Next.app/Contents/MacOS/DiskTide" --tui ~/Developer
+alias disktide='"/Applications/DiskTide Next.app/Contents/MacOS/DiskTide" --tui'
+disktide ~/Developer
 ```
 
 Arrows or `hjkl` move, Return opens a folder, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Hover over a slice or row to see its name, size and share without moving the selection. Click a folder to open it or a file to select it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns. Hover needs a terminal that reports pointer motion (mode 1003). Without it, clicks and keys still work.
+
+The tab title follows the open folder. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, also show when a scan is running, finished, failed or waiting on a folder that macOS has not opened. DiskTide reports itself as `disktide`.
 
 A completed scan is saved in `~/Library/Caches/local.tanner.DiskTide.Next/scans`, readable only by you, and opens at once next time. The header shows its age and `r` scans again. A stopped scan is not saved. The files contain file names, and deleting them is safe. Permission prompts apply to the terminal app, not to DiskTide.
 
@@ -46,7 +51,7 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 - The first regular-file name seen for each device and inode gets the bytes, including when the file has other links outside the selection. Additional hard links point to the first path and add nothing. Enumeration order can change attribution between sibling folders.
 - Local APFS scans read metadata in batches with `getattrlistbulk`. Allocation uses `ATTR_FILE_ALLOCSIZE` in bytes and logical size uses `ATTR_FILE_DATALENGTH`. Compressed or dataless files, missing fields, mount points and exceptional entries fall back to `fstatat` with `AT_SYMLINK_NOFOLLOW`. Other filesystems use the original stream and stat path. An unsupported first batch falls back to a fresh directory stream. A later read failure preserves the accepted pages and reports a partial scan. Directory opens use read-only descriptors and `O_NOFOLLOW`. Each opened child is checked against its observed device and inode. Prefetched folders are checked again by name before use. Symbolic links, repeated directory identities, sockets, FIFOs, device nodes and other special entries contribute no bytes. File data is never opened for scanning.
 - The root establishes the filesystem device. Entries on another `st_dev` are marked as skipped mounts. Scan that volume separately. The startup disk can span multiple APFS volumes. Selecting a specific data folder can cover content excluded when starting at the system root. Separate scans have independent identity tables and should not be added together.
-- A completed scan can have intentional exclusions. Errors, interrupted enumeration, invalid names, unreadable directories, cancellation, an overflow or the entry cap produce a visible partial scan. Retained bytes describe the entries actually measured. No bytes are inferred for missing entries.
+- A completed scan can have intentional exclusions. Errors, interrupted enumeration, invalid names, unreadable directories, cancellation, an overflow or a full identity index produce a visible partial scan. Retained bytes describe the entries actually measured. No bytes are inferred for missing entries.
 
 **These totals cannot predict space freed.** APFS clones have distinct inodes but can share physical extents. Per-file block counts can attribute the same storage to several files. Other hard links or snapshots may retain blocks when a name disappears. Snapshots outside the visible tree, filesystem overhead and other volumes sharing an APFS container affect free space. Finder and Disk Utility can also account differently for purgeable space. DiskTide does not enumerate snapshots, calculate exclusive extents or estimate reclaimable bytes.
 
@@ -64,13 +69,13 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
 
 ```sh
-./test.sh       # 27 core tests with small real fixtures and scripted errors
+./test.sh       # 29 core tests with small real fixtures and scripted errors
 ./build.sh      # optimized app for the current Mac architecture
 ./smoke.sh      # direct and Launch Services launches in the background
 ./preview.sh    # offscreen view checks and four PNGs under .build/previews
 ```
 
-The builder updates only this project’s own output. Keep `.build/created-next-bundle` alongside an existing app for in-place rebuilds. The module cache is disposable. The staged app must pass strict signature verification. Documents file providers can attach `com.apple.FinderInfo` to the visible app afterward. This can make `codesign --verify --strict` reject the extra metadata. The visible copy is checked with normal signature verification and a Launch Services smoke test. The build is local and is neither Developer ID signed nor notarized.
+The builder updates only this project’s own output. Keep `.build/created-next-bundle` alongside an existing app for in-place rebuilds. The module cache is disposable. The staged app must pass strict signature verification. Documents file providers can attach `com.apple.FinderInfo` to the visible app afterward. This can make `codesign --verify --strict` reject the extra metadata. The visible copy is checked with normal signature verification and a Launch Services smoke test. A local build is neither Developer ID signed nor notarized. `Scripts/release.sh` signs, notarizes and publishes a release.
 
 The tests cover sparse lengths and allocation, link loops, a replaced directory, hard-link attribution across branches and changing link counts, a FIFO, device boundaries, failed opens and interrupted reads, cancellation at three stages, partial totals, sorted navigation, chart geometry and overflow. Test code creates and cleans only its own synthetic fixtures. The smoke test scans the app’s own bundle and exits. The preview test checks the chooser configuration and captures Finder handoff URLs with a recording substitute. It leaves other windows alone.
 
