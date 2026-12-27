@@ -12,6 +12,6 @@ for fixture in /Applications/Xcode.app /System/Library/Frameworks "$HOME/Develop
 done
 ./Benchmarks/repeat.sh --synthetic 5000 192 > "$dest/synthetic.txt"
 for n in 1 2 3; do
-    ./bench.sh after --synthetic 50000 192 >> "$dest/scale.txt"
+    ./bench.sh run --synthetic 50000 192 >> "$dest/scale.txt"
 done
 wc -l "$dest"/*.txt

@@ -3,8 +3,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 . Scripts/environment.sh
-for which in before after after before before after; do
+for n in 1 2 3; do
     check_space
-    printf '%s ' "$which"
-    "$build/$which" "$@"
+    printf '%s ' "$n"
+    "$build/bench" "$@"
 done

@@ -39,19 +39,15 @@ private final class Generated: DirectoryCursor {
         let start = DispatchTime.now().uptimeNanoseconds
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
         var tick: Double?, ranked: Double?
-        #if !BASELINE
         var nextReport = 10.0
-        #endif
         let result = scanner.scan(url, cancelled: { Task.isCancelled }) { value in
             if tick == nil && value.entries > 0 { tick = elapsed() }
-            #if !BASELINE
             if elapsed() >= nextReport {
                 let summary = "t=\(Int(elapsed())) entries=\(value.entries) issues=\(value.issues) grouped=\(value.grouped)\n"
                 FileHandle.standardError.write(Data(summary.utf8))
                 nextReport += 10
             }
             if ranked == nil && !value.leaders.isEmpty { ranked = elapsed() }
-            #endif
         }
         let seconds = elapsed()
         var r = rusage()
@@ -61,16 +57,9 @@ private final class Generated: DirectoryCursor {
         let totals = result.items[0].usage
         precondition(totals == s.usage)
         print("scope=\(url.lastPathComponent) wall=\(seconds) cpu=\(cpu) rssMiB=\(Double(r.ru_maxrss)/1048576) tick=\(tick ?? seconds) ranked=\(ranked ?? seconds) entries=\(s.entries) folders=\(s.folders) files=\(s.files) links=\(s.hardLinks) symlinks=\(s.symlinks) skipped=\(s.excluded) mounts=\(s.mounts) revisited=\(s.revisited) issues=\(s.issues) allocated=\(totals.allocated) logical=\(totals.logical) end=\(result.end) retained=\(result.items.count)")
-        #if !BASELINE
         print("grouped=\(s.grouped)")
         for (reason, count) in s.errorCounts.sorted(by: { $0.key < $1.key }) {
             print("issue=\(reason) count=\(count)")
         }
-        #else
-        if !result.issues.isEmpty {
-            let groups = Dictionary(grouping: result.issues) { result.items[$0].problem ?? "other" }
-            for (reason, ids) in groups { print("issue=\(reason) retained_count=\(ids.count)") }
-        }
-        #endif
     }
 }

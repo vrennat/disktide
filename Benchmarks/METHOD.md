@@ -1,6 +1,6 @@
 # Reproducing the scanner measurements
 
-The harness compiles the original and current engines as two Swift 6 executables with the same optimization and deployment flags. `Original/` contains the three original scan sources copied before this iteration. It is excluded from the app. The command-line driver in `Run.swift` passes the same cancellation check to both and retains the result through measurement. No GUI is running inside the measured process.
+The harness compiles the scanner as a Swift 6 executable with the app's optimization and deployment flags. The command-line driver in `Run.swift` retains the result through measurement. No GUI is running inside the measured process.
 
 From the DiskTide project directory, run the following commands with the existing Apple toolchain.
 
@@ -9,7 +9,9 @@ From the DiskTide project directory, run the following commands with the existin
 ./Benchmarks/matrix.sh
 ```
 
-The matrix prints its new local results directory. Each paired workload launches six processes sequentially, in order **original, current, current, original, original, current**. Separate processes isolate high-water memory counters. The OS cache is shared. There is no cache purge or attempt to simulate a cold boot. Do not assume nominally identical directories remain unchanged between passes. Compare entry and skip counts and both byte totals in the raw logs first.
+The matrix prints its new local results directory. Each workload launches three processes sequentially. Separate processes isolate high-water memory counters. The OS cache is shared. There is no cache purge or attempt to simulate a cold boot. Do not assume nominally identical directories remain unchanged between passes. Compare entry and skip counts and both byte totals in the raw logs first.
+
+The recorded results also compare the original scanner, compiled with the same flags. Each paired workload ran in the order **original, current, current, original, original, current**. In `samples.tsv` these are `before` and `after`. The original's sources and the paired harness were removed after version 1.3.0. Check out the `v1.3.0` tag to repeat the comparison.
 
 To run one workload or the startup Data volume explicitly, use any of these commands.
 
@@ -17,14 +19,14 @@ To run one workload or the startup Data volume explicitly, use any of these comm
 ./Benchmarks/repeat.sh /Applications/Xcode.app
 ./Benchmarks/repeat.sh "$HOME/Developer"
 ./Benchmarks/repeat.sh --synthetic 5000 192
-./bench.sh after --synthetic 50000 192
-/usr/bin/time -l ./bench.sh after /System/Volumes/Data
+./bench.sh run --synthetic 50000 192
+/usr/bin/time -l ./bench.sh run /System/Volumes/Data
 ./Benchmarks/verify.sh /System/Volumes/Data
 ```
 
 The driver uses a monotonic clock around traversal, aggregation and ordering. It checks that root totals equal the two independent running sums. `cpu` includes process user and system time. `rssMiB` is macOS `getrusage(RUSAGE_SELF).ru_maxrss` divided by 1,048,576. It includes the scanner process and runtime and excludes the separate running GUI. The wrapper around the Data scan adds shell and measurement overhead, so use the driver's own `wall` and `rssMiB` for comparisons.
 
-`tick` is the first nonempty progress callback. `ranked` is the first callback carrying a positive-sized root entry for the live ranking. The previous engine exposed a running byte count but no per-entry results until return, so its ranked time is the full traversal time. This is a measurement of data availability, not time to painted pixels or a finished, interactive chart. The driver does not create a file per scanned row.
+`tick` is the first nonempty progress callback. `ranked` is the first callback carrying a positive-sized root entry for the live ranking. The original engine exposed a running byte count but no per-entry results until return, so its ranked time is the full traversal time. This is a measurement of data availability, not time to painted pixels or a finished, interactive chart. The driver does not create a file per scanned row.
 
 ## Workloads
 
@@ -35,10 +37,10 @@ The driver uses a monotonic clock around traversal, aggregation and ordering. It
 
 ## Profiling
 
-The initial profile used the system `sample` utility on a separate scanner process, never on the displayed app. For a local repeat, use a long enough workload for the five-second sample. Sampling is separate from the paired timings.
+The initial profile used the system `sample` utility on a separate scanner process, never on the displayed app. For a local repeat, use a long enough workload for the five-second sample. Sampling is separate from the recorded timings.
 
 ```sh
-.build/before "$HOME/Developer" &
+.build/bench "$HOME/Developer" &
 scanner_pid=$!
 sample "$scanner_pid" 5 5 -file .build/scanner-profile.txt
 wait "$scanner_pid"
