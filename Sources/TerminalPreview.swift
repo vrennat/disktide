@@ -91,7 +91,11 @@ struct PreviewPanel {
     static let header = 2         // Tab bar and metadata.
 
     init(_ view: PreviewView, width: Int, height: Int, palette: TerminalPalette) {
-        guard width > 0, height > 0 else { return }
+        // Still one line per row, which is what the screen reads.
+        guard width > 0, height > 0 else {
+            lines = Array(repeating: "", count: max(0, height))
+            return
+        }
         let blank = String(repeating: " ", count: width)
         var bar = ""
         var used = 0

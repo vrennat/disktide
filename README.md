@@ -53,7 +53,7 @@ On a tall terminal, the selected file also shows under the list, beside the char
 | Video and audio | A frame, the length and the size in pixels |
 | Anything else | The macOS thumbnail if there is one, otherwise the first 512 bytes in hex |
 
-Wheel, Page Up, Page Down, `J` and `K` scroll. `O` opens the file in its default app, `f` shows it in Finder, `c` copies its path and `p` shows it. Only pictures, video, audio, PDFs, plain text, source and office documents open this way. Scripts, programs, web pages, macro-enabled documents, online-only files and everything else stay in Finder.
+Wheel, Page Up, Page Down, `J` and `K` scroll. `O` opens the file in its default app, `f` shows it in Finder, `c` copies its path, quoted for a shell where it needs to be, and `p` shows it. Only pictures, video, audio, PDFs, plain text, source, `.docx`, `.xlsx`, `.pptx` and iWork documents open this way. Scripts, programs, web pages, older and macro-enabled Office formats, online-only files and everything else stay in Finder.
 
 Pictures, and the ring chart itself, use the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), which Rex supports. Other terminals get a coarse version drawn with half-block characters. In Rex, `O` uses `rex open` so the file opens on the computer you are sitting at. That needs Remote Control turned on in Rex. Without it, a session that did not come over SSH opens the file on the Mac running DiskTide.
 
@@ -95,7 +95,7 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
 
 ```sh
-./test.sh       # 38 core tests with small real fixtures and scripted errors
+./test.sh       # 39 core tests with small real fixtures and scripted errors
 ./build.sh      # optimized app for the current Mac architecture
 ./smoke.sh      # direct and Launch Services launches in the background
 ./preview.sh    # offscreen view checks and four PNGs under .build/previews

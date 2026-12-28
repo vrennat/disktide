@@ -93,6 +93,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("the chart is a picture where the terminal draws them", smoothChart),
             ("downloaded and huge files wait for Space", heldBack),
             ("graphics reply split at every byte is never typed keys", graphicsReply),
+            ("slow, endless and awkward input stays in bounds", hostileInput),
             ("highlighting keeps every character", highlighting),
             ("saved scan round trip and damaged files", savedScan),
             ("disktide command link and arguments", command)
@@ -108,7 +109,11 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
 
     private static func fixture(_ work: (URL) throws -> Void) throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("DiskTide-\(UUID())", isDirectory: true)
+        // Resolved, as the scanned root is: /var is a link.
+        let temporary = realpath(fm.temporaryDirectory.path, nil)!
+        defer { free(temporary) }
+        let root = URL(fileURLWithPath: String(cString: temporary), isDirectory: true)
+            .appendingPathComponent("DiskTide-\(UUID())", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
         try work(root)
@@ -462,11 +467,11 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         try expect(!tabs.isOpen && tabs.current == nil, "closing the last tab closes the panel")
     }
 
-    private static func load(_ url: URL, page: Int = 0) -> PreviewContent {
+    private static func load(_ url: URL, page: Int = 0, peek: Bool = false) -> PreviewContent {
         final class Box: @unchecked Sendable { var value: PreviewContent? }
         let box = Box(), done = DispatchSemaphore(value: 0)
         Task.detached {
-            box.value = await FilePreview.load(url, page: page, pixels: 200)
+            box.value = await FilePreview.load(url, page: page, pixels: 200, peek: peek)
             done.signal()
         }
         done.wait()
@@ -502,6 +507,27 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try TerminalGraphics.png(context.makeImage()!)!.write(to: image)
             let shown = load(image)
             guard case .picture = shown.body else { return try expect(false, "image") }
+
+            // A folder swapped for a link after the scan leads nowhere.
+            let outside = root.appendingPathComponent("outside"), swapped = root.appendingPathComponent("swapped")
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+            try Data("secret".utf8).write(to: outside.appendingPathComponent("s.txt"))
+            try FileManager.default.createSymbolicLink(at: swapped, withDestinationURL: outside)
+            let through = swapped.appendingPathComponent("s.txt")
+            guard case .note = load(through).body else { return try expect(false, "not through a link") }
+            try expect(!FilePreview.openable(through), "not opened through a link")
+
+            // Older Office formats can carry macros.
+            for name in ["a.xls", "a.xlt", "a.doc", "a.ppt", "a.pps", "a.xlsm", "a.docm", "a.ods"] {
+                let url = root.appendingPathComponent("office-\(name)")
+                try Data("x".utf8).write(to: url)
+                try expect(!FilePreview.openable(url), "never opened: \(name)")
+            }
+            for name in ["a.docx", "a.xlsx", "a.pptx"] {
+                let url = root.appendingPathComponent("office-\(name)")
+                try Data("x".utf8).write(to: url)
+                try expect(FilePreview.openable(url), "opens: \(name)")
+            }
             try expect(shown.meta.hasSuffix("40 × 20"), shown.meta)
 
             try expect(FilePreview.openable(image), "images open")
@@ -624,18 +650,34 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
     }
 
     private static func heldBack() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("held-\(UUID())")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let local = folder.appendingPathComponent("local.txt"), fetched = folder.appendingPathComponent("fetched.txt")
-        let large = folder.appendingPathComponent("large.tif")
-        for url in [local, fetched, large] { try Data("x".utf8).write(to: url) }
-        let mark = "0081;0;Browser;"
-        try expect(setxattr(fetched.path, "com.apple.quarantine", mark, mark.utf8.count, 0, 0) == 0, "marked")
-        try expect(truncate(large.path, FilePreview.peekLimit + 1) == 0, "grown")
-        try expect(FilePreview.held(local) == nil, "a local file shows by itself")
-        try expect(FilePreview.held(fetched)?.hasPrefix("Downloaded") == true, "a download waits")
-        try expect(FilePreview.held(large)?.hasPrefix("Large") == true, "a huge file waits")
+        try fixture { folder in
+            func make(_ name: String) throws -> URL {
+                let url = folder.appendingPathComponent(name)
+                try Data("x".utf8).write(to: url)
+                return url
+            }
+            let local = try make("local.txt"), fetched = try make("fetched.txt"), large = try make("large.tif")
+            let locked = try make("locked.txt"), hidden = try make("hidden.txt")
+            let mark = "0081;0;Browser;"
+            for url in [fetched, hidden] {
+                try expect(setxattr(url.path, "com.apple.quarantine", mark, mark.utf8.count, 0, 0) == 0, "marked")
+            }
+            try expect(truncate(large.path, FilePreview.peekLimit + 1) == 0, "grown")
+            try expect(chmod(locked.path, 0) == 0, "locked")
+            let deny = Process()
+            deny.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            deny.arguments = ["+a", "everyone deny readextattr", hidden.path]
+            try deny.run()
+            deny.waitUntilExit()
+            try expect(FilePreview.held(local) == nil, "a local file shows by itself")
+            try expect(FilePreview.held(fetched)?.hasPrefix("Downloaded") == true, "a download waits")
+            try expect(FilePreview.held(large)?.hasPrefix("Large") == true, "a huge file waits")
+            try expect(FilePreview.held(locked) != nil, "unreadable waits")
+            try expect(FilePreview.held(hidden) != nil, "a mark that cannot be read waits")
+            guard case .note = load(fetched, peek: true).body, case .text = load(fetched).body else {
+                return try expect(false, "the loader checks too")
+            }
+        }
     }
 
     private static func graphicsReply() throws {
@@ -662,12 +704,63 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         try expect(sent.components(separatedBy: "\u{1B}_G").count == 4 && sent.contains("m=0;"), "chunked")
     }
 
+    private static func hostileInput() throws {
+        setlocale(LC_CTYPE, "en_US.UTF-8")
+        // However slowly or long a reply runs, none of it is typed.
+        var parser = KeyParser()
+        _ = parser.feed(Array("\u{1B}_Gi=31;".utf8))
+        for _ in 0..<200 { try expect(parser.flush().isEmpty, "waits") }
+        try expect(parser.feed(Array("OK\u{1B}\\".utf8)) == [.graphics], "a slow reply")
+        for split in 1...2 {
+            let reply = Array("\u{1B}_Gi=31;OK\u{1B}\\".utf8)
+            var slow = KeyParser()
+            var got = slow.feed(Array(reply[..<split]))
+            for _ in 0..<200 { got += slow.flush() }
+            got += slow.feed(Array(reply[split...]))
+            try expect(!got.contains { if case .char = $0 { true } else { false } }, "paused at \(split): \(got)")
+        }
+        var long = KeyParser()
+        let flood = [UInt8](repeating: UInt8(ascii: "O"), count: 100_000)
+        try expect(long.feed(Array("\u{1B}_G".utf8) + flood).isEmpty && long.held <= KeyParser.longest, "bounded reply")
+        try expect(long.feed(Array("\u{1B}\\q".utf8)) == [.char("q")], "and then keys again")
+        var endless = KeyParser()
+        let digits = [UInt8](repeating: UInt8(ascii: "1"), count: 100_000)
+        try expect(endless.feed(Array("\u{1B}[".utf8) + digits).isEmpty && endless.held <= KeyParser.longest,
+                   "bounded sequence")
+        try expect(endless.feed(Array("~q".utf8)) == [.char("q")], "an overlong sequence is dropped")
+        var lost = KeyParser()
+        try expect(lost.feed(Array("\u{1B}_Gi=\u{3}".utf8)) == [.char("\u{3}")], "Control-C gets out")
+
+        try expect(TerminalText.quoted("/a/b.txt") == "/a/b.txt", "plain stays plain")
+        try expect(TerminalText.quoted("/a/my file; x") == "'/a/my file; x'", "quoted")
+        try expect(TerminalText.quoted("/a/it's $(x)") == "'/a/it'\\''s $(x)'", "quote inside")
+        try expect(TerminalText.width("❤️1️⃣") == 4, "emoji form is wide")
+
+        let root = Script(1, [("a.txt", file(11, 80, 40000)), ("❤️❤️❤️❤️❤️❤️❤️❤️.txt", file(12, 8, 100))])
+        for width in [0, 1, 2, 3, 10, 17, 25] {
+            var state = TerminalState(tree: run(root))
+            state.followSelection()
+            let view = PreviewView(tabs: state.preview, content: PreviewContent(meta: "m", body: .note("n")))
+            for shown in [view, nil] {
+                let screen = TerminalScreen(&state, width: width, height: 12, palette: TerminalPalette(), preview: shown)
+                for line in screen.lines.dropFirst(2).dropLast(2) {
+                    let plain = line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+                    try expect(TerminalText.width(plain) <= width, "width \(width): \(plain)")
+                }
+            }
+        }
+    }
+
     private static func highlighting() throws {
         let lines = ["/* open", "still */ let a = \"q\\\"x\" // end", "n = 0x1F", "\"unterminated \\"]
         for ext in ["swift", "py", "sql", "md", "json", "html", "zzz"] {
             let result = Syntax(extension: ext, name: "f").highlight(lines)
             try expect(result.map { $0.map(\.text).joined() } == lines, "\(ext) lost text")
         }
+        // Numerals that are not hex digits once never let the scan move on.
+        let numerals = ["x = ²", "١٢", "1️⃣ 2", "½+Ⅻ"]
+        try expect(Syntax(extension: "swift", name: "f").highlight(numerals).map { $0.map(\.text).joined() }
+                   == numerals, "numerals")
         let swift = Syntax(extension: "swift", name: "f").highlight(lines)
         try expect(swift[1][0] == Span(text: "still */", ink: .comment), "block comment carries over")
     }

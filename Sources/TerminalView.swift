@@ -98,9 +98,17 @@ enum TerminalText {
         }))
     }
 
+    // A path as one shell word, so pasting it runs nothing its name says.
+    static func quoted(_ path: String) -> String {
+        let plain = path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-+,:@%".contains($0)) }
+        return plain ? path : "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private static func width(_ c: Character) -> Int {
         guard let first = c.unicodeScalars.first else { return 0 }
-        if first.properties.isEmojiPresentation { return 2 }
+        // U+FE0F asks for the emoji form, which takes two cells.
+        if first.properties.isEmojiPresentation
+            || (first.properties.isEmoji && c.unicodeScalars.contains("\u{FE0F}")) { return 2 }
         return max(0, Int(wcwidth(wchar_t(first.value))))
     }
 
@@ -426,8 +434,11 @@ struct TerminalScreen {
                 let numbers = TerminalText.fit(shown.share, 6, right: true) + TerminalText.fit(shown.bytes, 9, right: true)
                 let small = bytes == 0 || Double(bytes) < Double(total) * Rings.smallest
                 let color = small ? TerminalPalette.gray : BranchColors.shades[index % BranchColors.shades.count]
-                let dot = palette.code(color) + "■\u{1B}[0m "
-                let text = TerminalText.fit(name, listWidth - 2 - 15 - (bar > 0 ? bar + 2 : 0))
+                // A very narrow list keeps the name and drops the rest.
+                let dot = listWidth > 2 ? palette.code(color) + "■\u{1B}[0m " : ""
+                let room = listWidth - (dot.isEmpty ? 0 : 2)
+                let sized = listWidth >= 20
+                let text = TerminalText.fit(name, room - (sized ? 15 : 0) - (bar > 0 ? bar + 2 : 0))
                 // White on a dark tint of the slice's own color reads on any theme.
                 let tint = index == state.cursor ? 0.7 : id == hoverRow ? 0.4 : nil
                 let style = tint.map {
@@ -445,7 +456,7 @@ struct TerminalScreen {
                         + blocks + String(repeating: " ", count: bar - blocks.count)
                         + (style.isEmpty ? "\u{1B}[0m" : "")
                 }
-                line += dot + style + text + meter + numbers + (style.isEmpty ? "" : "\u{1B}[0m")
+                line += dot + style + text + meter + (sized ? numbers : "") + (style.isEmpty ? "" : "\u{1B}[0m")
             } else if row == 0 && ids.isEmpty {
                 line += TerminalText.fit(folder.problem ?? "Folder is empty", listWidth)
             }

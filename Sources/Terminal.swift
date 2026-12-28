@@ -48,6 +48,7 @@ private final class PreviewJob: @unchecked Sendable {
         let url: URL
         let page: Int
         let pixels: Int
+        let peek: Bool   // Not asked for, so some files stay unread.
     }
     struct Result {
         let content: PreviewContent
@@ -61,7 +62,8 @@ private final class PreviewJob: @unchecked Sendable {
     init(_ request: Request, graphics: Bool) {
         self.request = request
         task = Task.detached(priority: .userInitiated) { [self] in
-            let content = await FilePreview.load(request.url, page: request.page, pixels: request.pixels)
+            let content = await FilePreview.load(request.url, page: request.page, pixels: request.pixels,
+                                                 peek: request.peek)
             var png: Data?
             if graphics, case .picture(let picture) = content.body, !Task.isCancelled {
                 png = TerminalGraphics.png(picture.image)
@@ -179,6 +181,7 @@ enum Terminal {
         var zoomed = false
         var kept = PreviewTabs()   // Open tabs, while a rescan runs.
         var loading: PreviewJob?
+        var decoding = [PreviewJob]()   // A dropped job runs on until its decoder returns.
         var shown: (request: PreviewJob.Request, result: PreviewJob.Result)?
         var wanted: (request: PreviewJob.Request, since: ContinuousClock.Instant)?
         var sent: (request: PreviewJob.Request, id: Int)?   // The picture the terminal holds.
@@ -217,12 +220,19 @@ enum Terminal {
             if let tab = state?.preview.current ?? looking, tab.note == nil {
                 // Twice the cell size keeps pictures sharp on dense screens.
                 let request = PreviewJob.Request(url: tab.url, page: tab.page,
-                                                 pixels: max(size.0 * cell.width, size.1 * cell.height) * 2)
+                                                 pixels: max(size.0 * cell.width, size.1 * cell.height) * 2,
+                                                 peek: state?.preview.current == nil)
                 if wanted?.request != request { wanted = (request, .now); dirty = true }
                 if shown?.request != request, loading?.request != request,
                    let wanted, ContinuousClock.now - wanted.since > .milliseconds(80) {
                     loading?.cancel()
-                    loading = PreviewJob(request, graphics: graphics)
+                    loading = nil
+                    // Two at most, so passing over slow files cannot pile them up.
+                    decoding.removeAll { $0.finished != nil }
+                    if decoding.count < 2 {
+                        loading = PreviewJob(request, graphics: graphics)
+                        decoding.append(loading!)
+                    }
                 }
                 if let running = loading, let result = running.finished {
                     shown = (running.request, result)
@@ -460,7 +470,7 @@ enum Terminal {
                     status = "Not copied: the name has control characters"
                 case .char("c"):
                     // OSC 52 sets the clipboard of the computer showing the terminal.
-                    emit("\u{1B}]52;c;\(Data(target.path.utf8).base64EncodedString())\u{7}")
+                    emit("\u{1B}]52;c;\(Data(TerminalText.quoted(target.path).utf8).base64EncodedString())\u{7}")
                     status = "Path copied"
                 case .char("p"): status = target.path
                 case .click(let column, let row):

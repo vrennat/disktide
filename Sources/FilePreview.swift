@@ -22,67 +22,114 @@ struct PreviewContent: Sendable {
     var pages = 1
 }
 
+// An open regular file, reached without following a link anywhere on the way.
+// Decoders read from this descriptor, so a path swapped later changes nothing.
+private final class OpenFile {
+    let descriptor: Int32
+    let info: stat
+
+    init?(_ url: URL) {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var found = stat()
+        guard fstat(fd, &found) == 0, found.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        descriptor = fd
+        info = found
+    }
+    deinit { close(descriptor) }
+
+    var online: Bool { info.st_flags & UInt32(SF_DATALESS) == 0 }
+
+    func read(limit: Int) -> Data? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while data.count < limit {
+            let n = pread(descriptor, &buffer, min(buffer.count, limit - data.count), off_t(data.count))
+            if n < 0 { return errno == EINTR ? data : nil }
+            if n == 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        return data
+    }
+
+    // For the decoders that take their bytes through Core Graphics.
+    var provider: CGDataProvider? {
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0, getBytePointer: nil, releaseBytePointer: nil,
+            getBytesAtPosition: { info, buffer, position, count in
+                let file = Unmanaged<OpenFile>.fromOpaque(info!).takeUnretainedValue()
+                return max(0, pread(file.descriptor, buffer, count, position))
+            },
+            releaseInfo: { Unmanaged<OpenFile>.fromOpaque($0!).release() })
+        return CGDataProvider(directInfo: Unmanaged.passRetained(self).toOpaque(), size: info.st_size,
+                              callbacks: &callbacks)
+    }
+}
+
 enum FilePreview {
     static let textLimit = 512 * 1024
     static let lineLimit = 5000
     static let columnLimit = 1000
     static let pictureLimit = 2560   // Longest side, in pixels.
 
-    // `pixels` is the space the picture will be shown in.
-    static func load(_ url: URL, page: Int, pixels: Int) async -> PreviewContent {
+    // `pixels` is the space the picture will be shown in. A `peek` was not asked
+    // for, so it also leaves alone what `held` names.
+    static func load(_ url: URL, page: Int, pixels: Int, peek: Bool = false) async -> PreviewContent {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             return PreviewContent(meta: "Unavailable", body: .note(String(cString: strerror(errno))))
         }
         var type = UTType(filenameExtension: url.pathExtension)
-        // macOS takes these for MPEG transport streams. Source has no zero bytes.
-        if ["ts", "mts"].contains(url.pathExtension.lowercased()), info.st_mode & S_IFMT == S_IFREG,
-           info.st_flags & UInt32(SF_DATALESS) == 0, read(url, limit: 4096)?.contains(0) == false {
-            type = .sourceCode
-        }
-        let kind = type?.localizedDescription ?? (url.pathExtension.isEmpty ? "File" : url.pathExtension.uppercased())
+        var kind = type?.localizedDescription ?? (url.pathExtension.isEmpty ? "File" : url.pathExtension.uppercased())
         let size = ByteText.short(Int64(info.st_size))
-        let base = "\(kind) · \(size)"
+        var base = "\(kind) · \(size)"
         guard info.st_mode & S_IFMT == S_IFREG else {
             return PreviewContent(meta: base, body: .note("Not a regular file."))
         }
         // Reading an online-only file would download it.
-        guard info.st_flags & UInt32(SF_DATALESS) == 0 else {
-            return PreviewContent(meta: base, body: .note("This file is online only. Previewing it would download it."))
-        }
-        guard let head = read(url, limit: textLimit) else {
+        let onlineOnly = PreviewContent(meta: base,
+                                        body: .note("This file is online only. Previewing it would download it."))
+        guard info.st_flags & UInt32(SF_DATALESS) == 0 else { return onlineOnly }
+        guard let file = OpenFile(url) else {
             return PreviewContent(meta: base, body: .note("Could not read this file."))
         }
+        guard file.online else { return onlineOnly }
+        if peek, let reason = held(file) { return PreviewContent(meta: base, body: .note(reason)) }
+        // Passed over already: nothing more is worth decoding.
+        let dropped = PreviewContent(meta: base, body: .note("Not loaded."))
+        guard !Task.isCancelled, let head = file.read(limit: textLimit) else {
+            return Task.isCancelled ? dropped : PreviewContent(meta: base, body: .note("Could not read this file."))
+        }
+        // macOS takes these for MPEG transport streams. Source has no zero bytes.
+        if ["ts", "mts"].contains(url.pathExtension.lowercased()), !head.prefix(4096).contains(0) {
+            type = .sourceCode
+            kind = UTType.sourceCode.localizedDescription ?? kind
+            base = "\(kind) · \(size)"
+        }
         let side = max(64, min(pictureLimit, pixels))
-        if type?.conforms(to: .pdf) == true { return pdf(url, page: page, side: side, size: size) }
+        if type?.conforms(to: .pdf) == true { return pdf(file, page: page, side: side, size: size) }
         // SVG is an image type that ImageIO cannot draw, and reads well as text.
-        if type?.conforms(to: .image) == true, let shown = image(url, side: side, base: base) { return shown }
-        if type?.conforms(to: .audiovisualContent) == true, let shown = await video(url, side: side, base: base) {
+        if type?.conforms(to: .image) == true, let shown = image(file, side: side, base: base) { return shown }
+        if let type, type.conforms(to: .audiovisualContent),
+           let shown = await video(file, type: type, side: side, base: base) {
             return shown
         }
-        if !head.contains(0) { return text(head, url: url, total: Int64(info.st_size), base: base) }
-        if let picture = await thumbnail(url, side: side) {
+        if !head.contains(0) { return text(head, url: url, total: Int64(file.info.st_size), base: base) }
+        if Task.isCancelled { return dropped }
+        if let picture = await thumbnail(url, side: side), same(url, as: file) {
             return PreviewContent(meta: base, body: .picture(picture))
         }
         return PreviewContent(meta: base, body: .text(hex(head.prefix(512)), truncated: head.count > 512))
     }
 
-    // No following links and no waiting on a pipe that took the file's place.
-    private static func read(_ url: URL, limit: Int) -> Data? {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while data.count < limit {
-            let n = Darwin.read(fd, &buffer, min(buffer.count, limit - data.count))
-            if n < 0 { return errno == EINTR ? data : nil }
-            if n == 0 { break }
-            data.append(contentsOf: buffer[0..<n])
-        }
-        return data
+    // Quick Look takes only a path, so what it drew counts only if the path
+    // still leads to the file that was checked.
+    private static func same(_ url: URL, as file: OpenFile) -> Bool {
+        guard let now = OpenFile(url) else { return false }
+        return now.info.st_dev == file.info.st_dev && now.info.st_ino == file.info.st_ino
     }
 
     private static func text(_ data: Data, url: URL, total: Int64, base: String) -> PreviewContent {
@@ -125,8 +172,9 @@ enum FilePreview {
         }
     }
 
-    private static func image(_ url: URL, side: Int, base: String) -> PreviewContent? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    private static func image(_ file: OpenFile, side: Int, base: String) -> PreviewContent? {
+        guard let provider = file.provider,
+              let source = CGImageSourceCreateWithDataProvider(provider, nil) else { return nil }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceCreateThumbnailWithTransform: true,
                        kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary
@@ -142,9 +190,9 @@ enum FilePreview {
         return PreviewContent(meta: meta, body: .picture(PreviewPicture(image: shown)))
     }
 
-    private static func pdf(_ url: URL, page: Int, side: Int, size: String) -> PreviewContent {
+    private static func pdf(_ file: OpenFile, page: Int, side: Int, size: String) -> PreviewContent {
         let base = "PDF · \(size)"
-        guard let document = CGPDFDocument(url as CFURL) else {
+        guard let provider = file.provider, let document = CGPDFDocument(provider) else {
             return PreviewContent(meta: base, body: .note("Could not read this PDF."))
         }
         guard document.isUnlocked || document.unlockWithPassword("") else {
@@ -167,6 +215,7 @@ enum FilePreview {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(origin: .zero, size: target))
         // getDrawingTransform only shrinks, so scale up separately.
+        if Task.isCancelled { return PreviewContent(meta: base, body: .note("Not loaded.")) }
         context.scaleBy(x: scale, y: scale)
         context.concatenate(sheet.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: width, height: height),
                                                       rotate: 0, preserveAspectRatio: true))
@@ -178,10 +227,14 @@ enum FilePreview {
                               body: .picture(PreviewPicture(image: image)), pages: count)
     }
 
-    private static func video(_ url: URL, side: Int, base: String) async -> PreviewContent? {
+    private static func video(_ file: OpenFile, type: UTType, side: Int, base: String) async -> PreviewContent? {
         // A movie can name other files and addresses. Follow none of them.
-        let asset = AVURLAsset(url: url, options: [
-            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+        var options: [String: Any] = [
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue]
+        // The descriptor's name has no extension to tell the format by.
+        options[AVURLAssetOverrideMIMETypeKey] = type.preferredMIMEType
+        let asset = AVURLAsset(url: URL(fileURLWithPath: "/dev/fd/\(file.descriptor)"), options: options)
+        defer { withExtendedLifetime(file) {} }
         guard let duration = try? await asset.load(.duration) else { return nil }
         let seconds = duration.seconds.isFinite ? max(0, Int(duration.seconds.rounded())) : 0
         let time = seconds >= 3600
@@ -198,6 +251,7 @@ enum FilePreview {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: side, height: side)
+        if Task.isCancelled { return PreviewContent(meta: meta, body: .note("Not loaded.")) }
         // A tenth of the way in skips black lead-ins.
         let at = CMTime(seconds: min(duration.seconds.isFinite ? duration.seconds / 10 : 0, 30), preferredTimescale: 600)
         guard let frame = try? await generator.image(at: at).image else {
@@ -223,29 +277,42 @@ enum FilePreview {
     // and a huge one should not start decoding.
     static let peekLimit: Int64 = 50_000_000
     static func held(_ url: URL) -> String? {
-        if getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
+        var info = stat()
+        // Online-only files are never read, and loading says so.
+        if lstat(url.path, &info) == 0, info.st_flags & UInt32(SF_DATALESS) != 0 { return nil }
+        guard let file = OpenFile(url) else { return unchecked }
+        return held(file)
+    }
+
+    private static let unchecked = "Could not check this file. Press Space to preview it."
+
+    // Anything but a clear "not marked" holds the file back.
+    private static func held(_ file: OpenFile) -> String? {
+        if fgetxattr(file.descriptor, "com.apple.quarantine", nil, 0, 0, 0) >= 0 {
             return "Downloaded file. Press Space to preview it."
         }
-        var info = stat()
-        if lstat(url.path, &info) == 0, info.st_size > peekLimit {
-            return "Large file (\(ByteText.short(info.st_size))). Press Space to preview it."
+        if errno != ENOATTR { return unchecked }
+        if file.info.st_size > peekLimit {
+            return "Large file (\(ByteText.short(file.info.st_size))). Press Space to preview it."
         }
         return nil
     }
 
     // "Open" hands a file to another app, so it takes a list of types that are
     // only viewed there. Everything else stays in Finder.
+    // Older Office formats and the broad spreadsheet and presentation types are
+    // left off: they can carry macros.
     private static let viewable: [UTType] = [.image, .audiovisualContent, .pdf, .plainText, .sourceCode, .json, .yaml,
-                                             .rtf, .spreadsheet, .presentation]
-        + ["docx", "doc", "pages"].compactMap { UTType(filenameExtension: $0) }
+                                             .rtf, .commaSeparatedText, .tabSeparatedText]
+        + ["docx", "xlsx", "pptx", "pages", "numbers", "key"].compactMap { UTType(filenameExtension: $0) }
     // Types on that list which run scripts or macros where they open.
-    private static let refused: Set<String> = ["command", "tool", "terminal", "svg", "svgz", "xlsm", "xltm", "pptm", "potm"]
+    private static let refused: Set<String> = ["command", "tool", "terminal", "svg", "svgz"]
 
     static func openable(_ url: URL) -> Bool {
         var info = stat()
         // Opening an online-only file would download it.
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_flags & UInt32(SF_DATALESS) == 0,
+              info.st_flags & UInt32(SF_DATALESS) == 0, OpenFile(url) != nil,
               let type = UTType(filenameExtension: url.pathExtension),
               !refused.contains(url.pathExtension.lowercased()),
               ![UTType.script, .executable, .application, .shellScript].contains(where: type.conforms) else { return false }

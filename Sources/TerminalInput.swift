@@ -12,91 +12,123 @@ enum Key: Equatable {
 }
 
 // Pointer motion arrives fast enough that reads often end inside a sequence.
-// The unfinished part is held for the next read: parsed early, its ESC would go
-// back a folder and the "m" ending a button release would switch the measure.
+// The parser keeps its place between reads: parsed early, its ESC would go back
+// a folder and the "m" ending a button release would switch the measure.
+// What it holds is bounded, and nothing inside a graphics reply is ever a key,
+// however slowly the reply arrives.
 struct KeyParser {
-    private var held = [UInt8]()
-    var waiting: Bool { !held.isEmpty }
-    private var stalls = 0
-    // A graphics reply cut off by a slow link must not be given up on as soon
-    // as a key would be: its letters would then be read as typed.
-    private var replying: Bool {
-        held.starts(with: [27, UInt8(ascii: "_")]) && (held.count == 2 || held[2] == UInt8(ascii: "G"))
+    private enum State {
+        case ground, escape
+        case underscore            // ESC _, which only a G makes a reply.
+        case reply, replyEscape    // Inside a reply, and at its closing ESC \.
+        case sequence              // After ESC [ or ESC O.
+        case orphan, orphanUnderscore   // An ESC was given up on as a key.
     }
+    static let longest = 256
+    private var state = State.ground
+    private var body = [UInt8]()   // Of a reply or sequence, never past `longest`.
+    private var overflowed = false
+    private var stalls = 0
+    var held: Int { body.count }
+    var waiting: Bool { [.escape, .underscore, .sequence].contains(state) }
 
     mutating func feed(_ bytes: [UInt8]) -> [Key] {
-        let input = held + bytes
-        held = []
         stalls = 0
         var result = [Key]()
-        var i = 0
-        while i < input.count {
-            let start = i
-            let byte = input[i]
-            i += 1
-            guard byte == 27 else {
+        for byte in bytes { take(byte, into: &result) }
+        return result
+    }
+
+    private mutating func take(_ byte: UInt8, into result: inout [Key]) {
+        switch state {
+        case .ground, .orphan:
+            if state == .orphan && byte == UInt8(ascii: "_") {
+                state = .orphanUnderscore
+            } else if byte == 27 {
+                state = .escape
+            } else {
+                state = .ground
                 switch byte {
                 case 13, 10: result.append(.enter)
                 case 127, 8: result.append(.left)
                 default: result.append(.char(Character(UnicodeScalar(byte))))
                 }
-                continue
             }
-            guard i < input.count else {
-                held = [27]
-                break
-            }
-            // APC, the reply to the graphics query, ends with ESC \. Only the
-            // G that starts it tells it apart from Alt with an underscore.
-            if input[i] == UInt8(ascii: "_") {
-                guard i + 1 < input.count else {
-                    held = Array(input[start...])
-                    break
-                }
-                if input[i + 1] == UInt8(ascii: "G") {
-                    var end = i + 2
-                    while end < input.count, input[end] != 27 { end += 1 }
-                    guard end + 1 < input.count else {
-                        if input.count - start < 256 { held = Array(input[start...]) }
-                        break
-                    }
-                    // Any other ESC means the rest of the reply was lost.
-                    guard input[end + 1] == UInt8(ascii: "\\") else {
-                        i = end
-                        continue
-                    }
-                    let body = String(decoding: input[(i + 1)..<end], as: UTF8.self)
-                    if body == "Gi=\(TerminalGraphics.queryID);OK" { result.append(.graphics) }
-                    i = end + 2
-                    continue
-                }
-            }
-            guard input[i] == UInt8(ascii: "[") || input[i] == UInt8(ascii: "O") else {
+        case .escape:
+            if byte == UInt8(ascii: "_") {
+                state = .underscore
+            } else if byte == UInt8(ascii: "[") || byte == UInt8(ascii: "O") {
+                begin(.sequence)
+            } else {
                 result.append(.escape)
-                continue
+                state = .ground
+                take(byte, into: &result)
             }
-            i += 1
-            // A new ESC means the rest of this sequence was lost.
-            while i < input.count, input[i] != 27, !(0x40...0x7E).contains(input[i]) { i += 1 }
-            guard i < input.count else {
-                held = Array(input[start...])
-                break
+        case .underscore, .orphanUnderscore:
+            if byte == UInt8(ascii: "G") {
+                begin(.reply)
+            } else {
+                // Alt with an underscore. A given-up ESC has been reported.
+                if state == .underscore { result += [.escape, .char("_")] }
+                state = .ground
+                take(byte, into: &result)
             }
-            if input[i] == 27 { continue }
-            i += 1
-            if let key = Self.key(String(decoding: input[(start + 2)..<i], as: UTF8.self)) { result.append(key) }
+        case .reply:
+            if byte == 27 {
+                state = .replyEscape
+            } else if byte < 32 {   // No reply holds these, so it was lost.
+                state = .ground
+                take(byte, into: &result)
+            } else {
+                keep(byte)
+            }
+        case .replyEscape:
+            if byte == UInt8(ascii: "\\") {
+                if !overflowed && String(decoding: body, as: UTF8.self) == "i=\(TerminalGraphics.queryID);OK" {
+                    result.append(.graphics)
+                }
+                begin(.ground)
+            } else {   // Any other ESC means the rest of the reply was lost.
+                state = .escape
+                take(byte, into: &result)
+            }
+        case .sequence:
+            if byte == 27 {   // A new ESC means the rest of this one was lost.
+                state = .escape
+            } else if (0x40...0x7E).contains(byte) {
+                keep(byte)
+                if !overflowed, let key = Self.key(String(decoding: body, as: UTF8.self)) { result.append(key) }
+                begin(.ground)
+            } else {
+                keep(byte)
+            }
         }
-        return result
+    }
+
+    private mutating func begin(_ next: State) {
+        state = next
+        body = []
+        overflowed = false
+    }
+    private mutating func keep(_ byte: UInt8) {
+        if body.count < Self.longest { body.append(byte) } else { overflowed = true }
     }
 
     // Nothing followed, so a held ESC was the key itself.
     mutating func flush() -> [Key] {
-        if replying && stalls < 80 {   // About two seconds.
+        switch state {
+        case .escape:
+            state = .orphan
+            return [.escape]
+        case .underscore, .sequence:
             stalls += 1
+            if stalls >= 80 {   // About two seconds.
+                if state == .underscore { state = .orphanUnderscore } else { begin(.ground) }
+            }
+            return []
+        default:
             return []
         }
-        defer { held = [] }
-        return held == [27] ? [.escape] : []
     }
 
     private static func key(_ body: String) -> Key? {

@@ -149,6 +149,7 @@ struct Syntax {
                 while i < chars.count, chars[i].isLetter || chars[i].isNumber || chars[i] == "_" { i += 1 }
                 add(start..<i, keywords.contains(String(chars[start..<i])) ? .keyword : .plain)
             } else if c.isNumber {
+                i += 1   // Not every numeral is a hex digit, so always move on.
                 while i < chars.count, chars[i].isHexDigit || "._xob".contains(chars[i]) { i += 1 }
                 add(start..<i, .number)
             } else {
