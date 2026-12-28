@@ -57,6 +57,10 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
 
 @main enum CoreTests {
     static func main() {
+        // The preview test runs this binary as the helper.
+        if CommandLine.arguments.dropFirst().first == PreviewProcess.flag {
+            exit(PreviewProcess.serve(Array(CommandLine.arguments.dropFirst(2))))
+        }
         let tests: [(String, () throws -> Void)] = [
             ("real files, sparse length, directory, hard link, symlink loop and FIFO", realFiles),
             ("root symlink and replacement during traversal", replacement),
@@ -88,6 +92,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("terminal status and title", terminalStatus),
             ("preview tabs follow the selection until kept", previewTabs),
             ("preview reads text safely and refuses what it should not read", previewFiles),
+            ("preview helper returns content and is killed when it stalls", previewHelper),
             ("preview panel fits, clicks and places pictures", previewScreen),
             ("tall terminals show the selection beside the chart", peeking),
             ("the chart is a picture where the terminal draws them", smoothChart),
@@ -517,18 +522,13 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             guard case .note = load(through).body else { return try expect(false, "not through a link") }
             try expect(!FilePreview.openable(through), "not opened through a link")
 
-            // Quitting removes the copies that decodes still hold.
-            let copies = FilePreview.Copies()
-            let copy = copies.add(Data("x".utf8), named: "docx")!
-            copies.close()
-            try expect(!FileManager.default.fileExists(atPath: copy.path), "removed")
-            try expect(copies.add(Data("x".utf8), named: "docx") == nil, "and none made after")
-
             // Older Office formats can carry macros.
             for name in ["a.xls", "a.xlt", "a.doc", "a.ppt", "a.pps", "a.xlsm", "a.docm", "a.ods"] {
                 let url = root.appendingPathComponent("office-\(name)")
                 try Data("x".utf8).write(to: url)
-                try expect(!FilePreview.openable(url), "never opened: \(name)")
+                try expect(!FilePreview.openable(url), "not opened at once: \(name)")
+                try expect(FilePreview.needsConfirmation(url) == ["a.xls", "a.doc", "a.ppt", "a.ods"].contains(name),
+                           "opens when confirmed: \(name)")
             }
             for name in ["a.docx", "a.xlsx", "a.pptx"] {
                 let url = root.appendingPathComponent("office-\(name)")
@@ -552,6 +552,38 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                 try Data("x".utf8).write(to: url)
                 try expect(!FilePreview.openable(url), "never opened: \(name)")
             }
+        }
+    }
+
+    private static func previewHelper() throws {
+        try fixture { root in
+            let text = root.appendingPathComponent("a.swift"), picture = root.appendingPathComponent("p.png")
+            try Data("let a = 1\n".utf8).write(to: text)
+            try TerminalGraphics.png(FilePreview.bitmap(width: 40, height: 20)!.makeImage()!)!.write(to: picture)
+            let own = URL(fileURLWithPath: CommandLine.arguments[0])
+            func wait(_ job: PreviewProcess) -> PreviewResult? {
+                for _ in 0..<1000 where job.finished == nil { usleep(10_000) }
+                return job.finished
+            }
+            let request = PreviewRequest(url: text, page: 0, pixels: 200, peek: false)
+            guard case .text(let lines, _)? = wait(PreviewProcess(request, executable: own))?.content.body
+            else { return try expect(false, "text from the helper") }
+            try expect(lines.count == 1 && lines[0].contains { $0.ink == .keyword }, "highlighted")
+            let drawn = wait(PreviewProcess(PreviewRequest(url: picture, page: 0, pixels: 200, peek: false),
+                                            executable: own))
+            guard case .picture(let shown)? = drawn?.content.body else { return try expect(false, "picture") }
+            try expect(shown.image.width == 40 && drawn?.png != nil, "picture and its bytes")
+
+            let stuck = root.appendingPathComponent("stuck.sh")
+            try Data("#!/bin/sh\nexec /bin/sleep 30\n".utf8).write(to: stuck)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stuck.path)
+            let slow = PreviewProcess(request, executable: stuck, limit: 0.3)
+            guard case .note(let note)? = wait(slow)?.content.body else { return try expect(false, "a note") }
+            try expect(note.contains("too long") && !slow.running, note)
+            let dropped = PreviewProcess(request, executable: stuck)
+            dropped.cancel()
+            for _ in 0..<500 where dropped.running { usleep(10_000) }
+            try expect(!dropped.running, "cancel kills")
         }
     }
 
@@ -737,45 +769,46 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                    "bounded sequence")
         try expect(endless.feed(Array("~q".utf8)) == [.char("q")], "an overlong sequence is dropped")
         // A pause after any byte of the reply, while the answer is awaited.
-        let answer = Array("\u{1B}_Gi=31;OK\u{1B}\\\u{1B}[?62c".utf8)
-        for split in 1..<12 {
+        func report(_ number: Int) -> [UInt8] { Array("\u{1B}[1;\(number + 2)R".utf8) }
+        let answer = Array("\u{1B}_Gi=31;OK\u{1B}\\".utf8) + report(1)
+        for split in 1..<answer.count {
             var waiting = KeyParser()
-            waiting.owed = 1
+            _ = waiting.ask()
             var got = waiting.feed(Array(answer[..<split]))
             for _ in 0..<200 { got += waiting.flush() }
             got += waiting.feed(Array(answer[split...]))
-            try expect(got == [.graphics] && waiting.owed == 0, "awaited, paused at \(split): \(got)")
+            try expect(got == [.graphics] && !waiting.owed, "awaited, paused at \(split): \(got)")
         }
         // A reply cut short: the stall asks again, and that answer frees the keys.
-        let device = Array("\u{1B}[?62c".utf8)
-        for owed in [1, 0] {
+        for asked in [true, false] {
             for cut in ["\u{1B}_", "\u{1B}_G", "\u{1B}_Gi=31;OK", "\u{1B}_Gi=31;EINVAL:", "\u{1B}_Gi=31;OK\u{1B}",
-                        "\u{1B}[", "\u{1B}[?6"] {
+                        "\u{1B}[", "\u{1B}[1;"] {
                 var short = KeyParser()
-                short.owed = owed
+                if asked { _ = short.ask() }
                 _ = short.feed(Array(cut.utf8))
                 for _ in 0..<KeyParser.patience { try expect(short.flush().isEmpty, "waits") }
-                try expect(short.takeProbe() && !short.takeProbe(), "asks once: \(cut.dropFirst())")
-                let got = short.feed(device) + short.feed(Array("q".utf8))
-                try expect(got == [.char("q")], "after \(cut.dropFirst()): \(got)")
+                try expect(short.takeProbe() != nil && short.takeProbe() == nil, "asks once: \(cut.dropFirst())")
+                let got = short.feed(report(asked ? 2 : 1)) + short.feed(Array("q".utf8))
+                try expect(got == [.char("q")] && !short.owed, "after \(cut.dropFirst()): \(got)")
+                try expect(short.feed([27]) + short.flush() == [.escape], "Escape is prompt again")
             }
         }
         var pressed = KeyParser()
-        pressed.owed = 1
+        _ = pressed.ask()
         _ = pressed.feed([27])
         for _ in 0..<KeyParser.patience { _ = pressed.flush() }
-        try expect(pressed.takeProbe() && pressed.feed(device) == [.escape], "Escape while awaiting")
-        // Two answers owed: the second is as guarded as the first.
-        for split in 1..<device.count {
+        try expect(pressed.takeProbe() != nil && pressed.feed(report(2)) == [.escape], "Escape while awaiting")
+        // The first answer arrives after a second question: that one is still owed.
+        for split in 1..<report(2).count {
             var both = KeyParser()
-            both.owed = 1
-            _ = both.feed(Array(device[..<1]))
+            _ = both.ask()
+            _ = both.feed(Array(report(1)[..<1]))
             for _ in 0..<KeyParser.patience { _ = both.flush() }
-            try expect(both.takeProbe(), "asked again")
-            var got = both.feed(Array(device[1...]) + Array(device[..<split]))
+            try expect(both.takeProbe() != nil, "asked again")
+            var got = both.feed(Array(report(1)[1...]) + Array(report(2)[..<split]))
             for _ in 0..<KeyParser.patience - 1 { got += both.flush() }
-            got += both.feed(Array(device[split...]))
-            try expect(got.isEmpty && both.owed == 0, "second answer paused at \(split): \(got)")
+            got += both.feed(Array(report(2)[split...]))
+            try expect(got.isEmpty && !both.owed, "second answer paused at \(split): \(got)")
         }
         var other = KeyParser()
         try expect(other.feed(Array("\u{1B}_Gi=5,p=1;OK\u{1B}\\".utf8)).isEmpty, "any framed reply is swallowed")

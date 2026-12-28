@@ -2,6 +2,9 @@ import AppKit
 
 @main enum DiskTide {
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == PreviewProcess.flag {
+            exit(PreviewProcess.serve(Array(CommandLine.arguments.dropFirst(2))))
+        }
         // Before NSApplication, so terminal mode gets no Dock icon or window.
         if let folders = Command.terminalArguments(CommandLine.arguments) {
             exit(Terminal.run(folders))

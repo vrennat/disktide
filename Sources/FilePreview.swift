@@ -77,7 +77,8 @@ enum FilePreview {
 
     // `pixels` is the space the picture will be shown in. A `peek` was not asked
     // for, so it also leaves alone what `held` names.
-    static func load(_ url: URL, page: Int, pixels: Int, peek: Bool = false) async -> PreviewContent {
+    static func load(_ url: URL, page: Int, pixels: Int, peek: Bool = false,
+                     scratch: URL = FileManager.default.temporaryDirectory) async -> PreviewContent {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             return PreviewContent(meta: "Unavailable", body: .note(String(cString: strerror(errno))))
@@ -98,10 +99,8 @@ enum FilePreview {
         }
         guard file.online else { return onlineOnly }
         if peek, let reason = held(file) { return PreviewContent(meta: base, body: .note(reason)) }
-        // Passed over already: nothing more is worth decoding.
-        let dropped = PreviewContent(meta: base, body: .note("Not loaded."))
-        guard !Task.isCancelled, let head = file.read(limit: textLimit) else {
-            return Task.isCancelled ? dropped : PreviewContent(meta: base, body: .note("Could not read this file."))
+        guard let head = file.read(limit: textLimit) else {
+            return PreviewContent(meta: base, body: .note("Could not read this file."))
         }
         // macOS takes these for MPEG transport streams. Source has no zero bytes.
         if ["ts", "mts"].contains(url.pathExtension.lowercased()), !head.prefix(4096).contains(0) {
@@ -118,8 +117,7 @@ enum FilePreview {
             return shown
         }
         if !head.contains(0) { return text(head, url: url, total: Int64(file.info.st_size), base: base) }
-        if Task.isCancelled { return dropped }
-        if let picture = await thumbnail(file, named: url.pathExtension, side: side) {
+        if let picture = await thumbnail(file, named: url.pathExtension, side: side, in: scratch) {
             return PreviewContent(meta: base, body: .picture(picture))
         }
         return PreviewContent(meta: base, body: .text(hex(head.prefix(512)), truncated: head.count > 512))
@@ -208,7 +206,6 @@ enum FilePreview {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(origin: .zero, size: target))
         // getDrawingTransform only shrinks, so scale up separately.
-        if Task.isCancelled { return PreviewContent(meta: base, body: .note("Not loaded.")) }
         context.scaleBy(x: scale, y: scale)
         context.concatenate(sheet.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: width, height: height),
                                                       rotate: 0, preserveAspectRatio: true))
@@ -244,7 +241,6 @@ enum FilePreview {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: side, height: side)
-        if Task.isCancelled { return PreviewContent(meta: meta, body: .note("Not loaded.")) }
         // A tenth of the way in skips black lead-ins.
         let at = CMTime(seconds: min(duration.seconds.isFinite ? duration.seconds / 10 : 0, 30), preferredTimescale: 600)
         guard let frame = try? await generator.image(at: at).image else {
@@ -255,57 +251,17 @@ enum FilePreview {
 
     // Quick Look takes only a path, so it gets a private copy of the bytes that
     // were checked, never the name in the scanned folder.
-    private static func thumbnail(_ file: OpenFile, named suffix: String, side: Int) async -> PreviewPicture? {
+    private static func thumbnail(_ file: OpenFile, named suffix: String, side: Int,
+                                  in scratch: URL) async -> PreviewPicture? {
         guard file.info.st_size <= peekLimit, let data = file.read(limit: Int(peekLimit)) else { return nil }
-        guard let copy = copies.add(data, named: suffix) else { return nil }
-        defer { copies.remove(copy) }
-        guard !Task.isCancelled else { return nil }
+        let copy = scratch.appendingPathComponent("DiskTide-thumbnail-\(UUID())").appendingPathExtension(suffix)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        guard FileManager.default.createFile(atPath: copy.path, contents: data,
+                                             attributes: [.posixPermissions: 0o600]) else { return nil }
         let request = QLThumbnailGenerator.Request(fileAt: copy, size: CGSize(width: side, height: side),
                                                    scale: 1, representationTypes: .thumbnail)
         let found = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
         return found.map { PreviewPicture(image: $0.cgImage) }
-    }
-
-    static let copies = Copies()
-    static func removeCopies() { copies.close() }
-
-    // The private copies in use, so that quitting can remove them too.
-    final class Copies: @unchecked Sendable {
-        private let lock = NSLock()
-        private var folders = Set<URL>()
-        private var closed = false
-
-        func add(_ data: Data, named suffix: String) -> URL? {
-            lock.withLock {
-                guard !closed else { return nil }
-                let manager = FileManager.default
-                let folder = manager.temporaryDirectory
-                    .appendingPathComponent("DiskTide-thumbnail-\(UUID())", isDirectory: true)
-                guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])) != nil else { return nil }
-                let copy = folder.appendingPathComponent("file").appendingPathExtension(suffix)
-                guard (try? data.write(to: copy)) != nil else {
-                    try? manager.removeItem(at: folder)
-                    return nil
-                }
-                folders.insert(folder)
-                return copy
-            }
-        }
-        func remove(_ copy: URL) {
-            lock.withLock {
-                let folder = copy.deletingLastPathComponent()
-                try? FileManager.default.removeItem(at: folder)
-                folders.remove(folder)
-            }
-        }
-        func close() {
-            lock.withLock {
-                closed = true
-                for folder in folders { try? FileManager.default.removeItem(at: folder) }
-                folders = []
-            }
-        }
     }
 
     static func bitmap(width: Int, height: Int) -> CGContext? {
@@ -342,18 +298,29 @@ enum FilePreview {
     // "Open" hands a file to another app, so it takes a list of types that are
     // only viewed there. Everything else stays in Finder.
     // Older Office formats and the broad spreadsheet and presentation types are
-    // left off: they can carry macros.
+    // left off: they can carry macros. The common ones open once confirmed.
     private static let viewable: [UTType] = [.image, .audiovisualContent, .pdf, .plainText, .sourceCode, .json, .yaml,
                                              .rtf, .commaSeparatedText, .tabSeparatedText]
         + ["docx", "xlsx", "pptx", "pages", "numbers", "key"].compactMap { UTType(filenameExtension: $0) }
     // Types on that list which run scripts or macros where they open.
     private static let refused: Set<String> = ["command", "tool", "terminal", "svg", "svgz"]
 
-    static func openable(_ url: URL) -> Bool {
+    private static let confirmed: Set<String> = ["doc", "xls", "ppt", "odt", "ods", "odp"]
+
+    static func needsConfirmation(_ url: URL) -> Bool {
+        confirmed.contains(url.pathExtension.lowercased()) && present(url)
+    }
+
+    // A local regular file, reached without a link.
+    private static func present(_ url: URL) -> Bool {
         var info = stat()
         // Opening an online-only file would download it.
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_flags & UInt32(SF_DATALESS) == 0, OpenFile(url) != nil,
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+            && info.st_flags & UInt32(SF_DATALESS) == 0 && OpenFile(url) != nil
+    }
+
+    static func openable(_ url: URL) -> Bool {
+        guard present(url),
               let type = UTType(filenameExtension: url.pathExtension),
               !refused.contains(url.pathExtension.lowercased()),
               ![UTType.script, .executable, .application, .shellScript].contains(where: type.conforms) else { return false }

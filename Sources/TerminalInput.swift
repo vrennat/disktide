@@ -18,6 +18,8 @@ enum Key: Equatable {
 // slowly it arrives: time alone cannot tell a late reply from a lost one. A
 // stalled one is settled by asking the terminal another question. Answers come
 // in order, so when that one arrives, the earlier reply is complete or gone.
+// The question is where the cursor is, after moving it to a column that numbers
+// the question, so each answer says which one it is.
 struct KeyParser {
     private enum State {
         case ground, escape
@@ -33,17 +35,24 @@ struct KeyParser {
     private var stalls = 0
     private var stuck = false
     static let patience = 80   // Flushes, about two seconds.
-    // Device queries not yet answered. While any is owed, a lone ESC may be the
-    // start of an answer and is not yet taken for the key.
-    var owed = 0
+    // While the latest query is unanswered, a lone ESC may be the start of an
+    // answer and is not yet taken for the key.
+    private(set) var owed = false
+    private var queries = 0
+    private var column: Int { queries % 8 + 2 }
     var held: Int { body.count }
     var waiting: Bool { ![.ground, .orphan, .orphanUnderscore].contains(state) }
     // True once for each stall: the caller then asks about the device.
-    mutating func takeProbe() -> Bool {
-        guard stuck else { return false }
+    mutating func takeProbe() -> String? {
+        guard stuck else { return nil }
         stuck = false
-        owed += 1
-        return true
+        return ask()
+    }
+    // The query to send next.
+    mutating func ask() -> String {
+        queries += 1
+        owed = true
+        return "\u{1B}[1;\(column)H\u{1B}[6n"
     }
 
     mutating func feed(_ bytes: [UInt8]) -> [Key] {
@@ -113,8 +122,8 @@ struct KeyParser {
                 state = .escape
             } else if (0x40...0x7E).contains(byte) {
                 keep(byte)
-                // The answer about the device, asked for after the graphics one.
-                if byte == UInt8(ascii: "c") && body.first == UInt8(ascii: "?") { owed = max(0, owed - 1) }
+                // Earlier answers are older questions, and settle nothing.
+                if owed && String(decoding: body, as: UTF8.self) == "1;\(column)R" { owed = false }
                 if !overflowed, let key = Self.key(String(decoding: body, as: UTF8.self)) { result.append(key) }
                 begin(.ground)
             } else {
@@ -134,7 +143,7 @@ struct KeyParser {
 
     // Nothing followed, so a held ESC was the key itself.
     mutating func flush() -> [Key] {
-        if state == .escape && owed == 0 {
+        if state == .escape && !owed {
             state = .orphan
             return [.escape]
         }

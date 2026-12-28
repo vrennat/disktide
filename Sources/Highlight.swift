@@ -3,11 +3,11 @@ import Foundation
 // A small line-based highlighter for previews: comments, strings, numbers and
 // keywords. It does not parse, so unusual syntax can be colored wrong.
 
-enum Ink: Equatable, Sendable {
+enum Ink: Equatable, Sendable, Codable {
     case plain, comment, string, number, keyword, heading
 }
 
-struct Span: Equatable, Sendable {
+struct Span: Equatable, Sendable, Codable {
     var text: String
     var ink: Ink
 }

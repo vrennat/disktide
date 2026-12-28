@@ -42,45 +42,12 @@ private func emit(_ text: String) {
     }
 }
 
-// Loads one preview off the main loop. A newer one cancels it.
-private final class PreviewJob: @unchecked Sendable {
-    struct Request: Equatable {
-        let url: URL
-        let page: Int
-        let pixels: Int
-        let peek: Bool   // Not asked for, so some files stay unread.
-    }
-    struct Result {
-        let content: PreviewContent
-        let png: Data?
-    }
-    let request: Request
-    private let lock = NSLock()
-    private var result: Result?
-    private var task: Task<Void, Never>?
-
-    init(_ request: Request, graphics: Bool) {
-        self.request = request
-        task = Task.detached(priority: .userInitiated) { [self] in
-            let content = await FilePreview.load(request.url, page: request.page, pixels: request.pixels,
-                                                 peek: request.peek)
-            var png: Data?
-            if graphics, case .picture(let picture) = content.body, !Task.isCancelled {
-                png = TerminalGraphics.png(picture.image)
-            }
-            lock.withLock { result = Result(content: content, png: png) }
-        }
-    }
-    func cancel() { task?.cancel() }
-    var finished: Result? { lock.withLock { result } }
-}
-
 // Opening from Rex goes to the computer the user sits at, which can differ
 // from the one holding the file. Rex refuses with its Remote Control setting
 // off, so a session that did not come over SSH then opens the file here.
-private func openFile(_ url: URL, later: @escaping @Sendable (String) -> Void) -> String {
+private func openFile(_ url: URL, confirmed: Bool, later: @escaping @Sendable (String) -> Void) -> String {
     let name = TerminalText.clean(url.lastPathComponent)
-    guard FilePreview.openable(url) else { return "Not opened: online only, or a type that could run something. Press f for Finder." }
+    guard FilePreview.openable(url) || confirmed && FilePreview.needsConfirmation(url) else { return "Not opened: online only, or a type that could run something. Press f for Finder." }
     let environment = ProcessInfo.processInfo.environment
     let openHere: @Sendable () -> String = {
         NSWorkspace.shared.open(url) ? "Opened \(name)" : "Could not open \(name)"
@@ -181,12 +148,12 @@ enum Terminal {
         var titled = root.path
         var graphics = false
         var zoomed = false
+        var confirming: URL?   // Asked to open once, waiting for the second press.
         var kept = PreviewTabs()   // Open tabs, while a rescan runs.
-        var loading: PreviewJob?
-        var decoding = [PreviewJob]()   // A dropped job runs on until its decoder returns.
-        var shown: (request: PreviewJob.Request, result: PreviewJob.Result)?
-        var wanted: (request: PreviewJob.Request, since: ContinuousClock.Instant)?
-        var sent: (request: PreviewJob.Request, id: Int)?   // The picture the terminal holds.
+        var loading: PreviewProcess?
+        var shown: (request: PreviewRequest, result: PreviewResult)?
+        var wanted: (request: PreviewRequest, since: ContinuousClock.Instant)?
+        var sent: (request: PreviewRequest, id: Int)?   // The picture the terminal holds.
         var picture = 0
         let firstPicture = Int(getpid()) % 100_000 * 2000 + 1000
         let notice = Notice()
@@ -194,13 +161,11 @@ enum Terminal {
         var wheels = 0
         defer {
             if let wheel { emit(TerminalGraphics.delete(id: wheel.id)) }
-            FilePreview.removeCopies()   // A decode cut off by quitting cannot.
             loading?.cancel()
             if let sent { emit(TerminalGraphics.delete(id: sent.id)) }
         }
-        // Every terminal answers about its device, after any graphics reply.
-        emit(TerminalGraphics.query + "\u{1B}[c")
-        parser.owed = 1
+        // Every terminal reports its cursor, after any graphics reply.
+        emit(TerminalGraphics.query + parser.ask())
         emit(TerminalTitle.sequence(titled))
         func report(_ status: ProgramStatus) {
             if status != reported { emit(status.sequence); reported = status }
@@ -224,20 +189,14 @@ enum Terminal {
             }
             if let tab = state?.preview.current ?? looking, tab.note == nil {
                 // Twice the cell size keeps pictures sharp on dense screens.
-                let request = PreviewJob.Request(url: tab.url, page: tab.page,
+                let request = PreviewRequest(url: tab.url, page: tab.page,
                                                  pixels: max(size.0 * cell.width, size.1 * cell.height) * 2,
                                                  peek: state?.preview.current == nil)
                 if wanted?.request != request { wanted = (request, .now); dirty = true }
                 if shown?.request != request, loading?.request != request,
                    let wanted, ContinuousClock.now - wanted.since > .milliseconds(80) {
                     loading?.cancel()
-                    loading = nil
-                    // Two at most, so passing over slow files cannot pile them up.
-                    decoding.removeAll { $0.finished != nil }
-                    if decoding.count < 2 {
-                        loading = PreviewJob(request, graphics: graphics)
-                        decoding.append(loading!)
-                    }
+                    loading = Bundle.main.executableURL.map { PreviewProcess(request, executable: $0) }
                 }
                 if let running = loading, let result = running.finished {
                     shown = (running.request, result)
@@ -296,7 +255,7 @@ enum Terminal {
             }
             if dirty, job == nil, var current = state {
                 var view: PreviewView?
-                var ready: PreviewJob.Result?
+                var ready: PreviewResult?
                 var tabs = current.preview
                 let look = current.peek(width: size.0, height: size.1)
                 if let look { tabs.follow(look, note: FilePreview.held(look)) }
@@ -367,7 +326,7 @@ enum Terminal {
                 input = parser.feed(Array(buffer[0..<count]))
             } else {
                 input = parser.flush()
-                if parser.takeProbe() { emit("\u{1B}[c") }
+                if let query = parser.takeProbe() { emit(query) }
             }
             for key in input {
                 if key == .char("q") || key == .char("\u{3}") {
@@ -375,11 +334,7 @@ enum Terminal {
                     return
                 }
                 if key == .graphics {
-                    // Anything already loaded has no picture data: load it again.
                     graphics = true
-                    shown = nil
-                    loading = nil
-                    wanted = nil
                     dirty = true
                     continue
                 }
@@ -431,6 +386,8 @@ enum Terminal {
                     }
                 }
                 var moved = false
+                let asked = confirming
+                confirming = nil
                 switch key {
                 case .up, .char("k"): current.move(-1); moved = true
                 case .down, .char("j"): current.move(1); moved = true
@@ -470,7 +427,11 @@ enum Terminal {
                 case .char("o"), .char("f"):
                     NSWorkspace.shared.activateFileViewerSelecting([target])
                     status = "Shown in Finder"
-                case .char("O") where open: status = openFile(target) { notice.set($0) }
+                case .char("O") where open && asked != target && FilePreview.needsConfirmation(target):
+                    confirming = target
+                    status = "This format can hold macros. Press O again to open it."
+                case .char("O") where open:
+                    status = openFile(target, confirmed: asked == target) { notice.set($0) }
                 // A newline in a pasted name could run what follows it.
                 case .char("c") where target.path.unicodeScalars.contains(where: {
                     [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }):
