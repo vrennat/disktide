@@ -403,9 +403,9 @@ enum AgentCommand {
             for index in found.indices { found[index].confirm(latest) }
             let unread = found.filter(\.unread).count
             if unread > 0 { (partial, errors["Unreadable when checked"]) = (true, unread) }
-            let kept = found.filter {
-                (options.category.map($0.category.localizedCaseInsensitiveContains) ?? true)
-                    && (options.safety ?? $0.safety) == $0.safety
+            let kept = found.filter { item in
+                (options.category.map { name in item.category.range(of: name, options: .caseInsensitive) != nil } ?? true)
+                    && (options.safety ?? item.safety) == item.safety
             }.sorted { ($0.usage[measure], $1.path) > ($1.usage[measure], $0.path) }
             rows = kept.map { item in
                 var row = Entry(path: item.path, bytes: item.usage[measure], kind: item.folder ? "folder" : "file")
