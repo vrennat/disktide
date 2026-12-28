@@ -26,10 +26,25 @@ struct Candidate: Equatable, Sendable {
     var folder = true
     var unread = false
 
-    // Looking at everything takes a while. What was swapped meanwhile gets no command.
-    mutating func confirm() {
-        guard command != nil, mark == nil || mark != FileMark(URL(fileURLWithPath: path)) else { return }
-        (safety, command, advice) = (.review, nil, "It changed while being checked. Run again.")
+    var project: String?         // The folder a build of it runs in.
+    var worktree = false
+
+    mutating func withhold(_ reason: String) { (safety, command, advice) = (.review, nil, reason) }
+
+    // Looking at everything takes a while, so a row is looked through again just
+    // before it is offered. What changed or came into use meanwhile gets no command.
+    mutating func confirm(_ activity: Activity?) {
+        guard command != nil else { return }
+        var ignored = Set<[UInt64]>()
+        let after = Reclaim.inspect(path, project: project, worktree: worktree, &ignored)
+        if after.unread { unread = true }
+        if after.hazard != nil || after.modified != modified || mark == nil || mark != FileMark(URL(fileURLWithPath: path)) {
+            withhold(after.hazard ?? "It changed while being checked. Run again.")
+        } else if let use = activity.map({ $0.use(of: path, project: worktree ? path : project) })
+            ?? "Could not tell whether it is in use." {
+            inUse = activity.map { _ in true }
+            withhold(use)
+        }
     }
 }
 
@@ -85,14 +100,15 @@ struct Reclaim {
         while let (id, path) = pending.popLast() {
             let item = tree.items[id]
             if item.usage[measure] < minimum { continue }
-            if let match = match(item, path), present(path, folder: item.kind == .folder) {
+            if let match = match(item, path), Self.present(path, folder: item.kind == .folder) {
                 var counted = seen
                 let candidate = candidate(id, path, match, &counted)
                 // A worktree still being worked in is looked through for its build output.
                 if !match.worktree || candidate.command != nil {
                     seen = counted
                     // Much of it may have been counted under another row already.
-                    if candidate.usage[measure] >= minimum { found.append(candidate) }
+                    // What could not be read is reported, however little of it was counted.
+                    if candidate.usage[measure] >= minimum || candidate.unread { found.append(candidate) }
                     continue
                 }
             }
@@ -109,7 +125,7 @@ struct Reclaim {
     }
 
     // Still there, and reached without a link anywhere on the way.
-    private func present(_ path: String, folder: Bool) -> Bool {
+    private static func present(_ path: String, folder: Bool) -> Bool {
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == (folder ? S_IFDIR : S_IFREG),
               let resolved = realpath(path, nil) else { return false }
@@ -119,20 +135,20 @@ struct Reclaim {
 
     // What is there now, read after the scan: the newest change, and why the
     // contents need a person, if they do.
-    private func inspect(_ path: String, _ match: Match,
-                         _ seen: inout Set<[UInt64]>) -> (modified: Date?, hazard: String?, usage: Usage) {
+    static func inspect(_ path: String, project: String?, worktree: Bool,
+                        _ seen: inout Set<[UInt64]>) -> (modified: Date?, hazard: String?, usage: Usage, unread: Bool) {
         let unreadable = "Not all of it could be read. Look before removing."
         var usage = Usage()
-        var latest = 0, device: dev_t?, hazard: String?
+        var latest = 0, device: dev_t?, hazard: String?, unread = false
         let name = (path as NSString).lastPathComponent
-        let projectless = match.project == nil && !match.worktree
+        let projectless = project == nil && !worktree
         let venv = name.hasSuffix("venv"), output = name == "target" || name == ".build"
         // fts, because this visits every file of every match.
-        guard let start = strdup(path) else { return (nil, unreadable, usage) }
+        guard let start = strdup(path) else { return (nil, unreadable, usage, true) }
         defer { free(start) }
         var paths: [UnsafeMutablePointer<CChar>?] = [start, nil]
         guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return (nil, unreadable, usage)
+            return (nil, unreadable, usage, true)
         }
         defer { fts_close(walk) }
         errno = 0
@@ -140,13 +156,13 @@ struct Reclaim {
             let kind = Int32(entry.pointee.fts_info)
             if kind == FTS_DP { continue }
             guard kind != FTS_DNR, kind != FTS_ERR, kind != FTS_NS, let info = entry.pointee.fts_statp else {
-                hazard = unreadable
+                (hazard, unread) = (unreadable, true)
                 continue
             }
             // Reading a cloud-only folder would download it.
             if kind == FTS_D && info.pointee.st_flags & UInt32(SF_DATALESS) != 0 {
                 fts_set(walk, entry, FTS_SKIP)
-                hazard = unreadable
+                (hazard, unread) = (unreadable, true)
             }
             latest = max(latest, info.pointee.st_mtimespec.tv_sec)
             if info.pointee.st_dev != device ?? info.pointee.st_dev { hazard = "Another volume is mounted inside." }
@@ -162,7 +178,7 @@ struct Reclaim {
             let child = String(cString: entry.pointee.fts_path
                 + Int(entry.pointee.fts_pathlen) - Int(entry.pointee.fts_namelen))
             // A linked worktree's own .git is the file that links it.
-            if child == ".git" && !(match.worktree && level == 1) {
+            if child == ".git" && !(worktree && level == 1) {
                 hazard = "Has a source checkout inside. Look before removing."
             }
             // Nothing a build writes puts these at the top of its output.
@@ -187,14 +203,14 @@ struct Reclaim {
                 hazard = "Holds a browser profile, which can include sign-ins. Look before removing."
             }
         }
-        if errno != 0 { hazard = unreadable }
-        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard, usage)
+        if errno != 0 { (hazard, unread) = (unreadable, true) }
+        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard, usage, unread)
     }
 
     // Only the age, to tell whether something is a leftover.
     private func newest(_ path: String) -> Date? {
         var ignored = Set<[UInt64]>()
-        return inspect(path, Match(category: "", safety: .review, advice: ""), &ignored).modified
+        return Self.inspect(path, project: nil, worktree: false, &ignored).modified
     }
 
     private func candidate(_ id: Int, _ path: String, _ match: Match, _ seen: inout Set<[UInt64]>) -> Candidate {
@@ -203,7 +219,7 @@ struct Reclaim {
         let folder = tree.items[id].kind == .folder
         let remove = (folder ? "rm -rf -- " : "rm -- ") + TerminalText.quoted(path)
         let mark = FileMark(URL(fileURLWithPath: path))   // Before looking through it.
-        let (modified, hazard, usage) = inspect(path, match, &seen)
+        let (modified, hazard, usage, unseen) = Self.inspect(path, project: match.project, worktree: match.worktree, &seen)
         let item = tree.items[id]
         let use = activity?.use(of: path, project: match.worktree ? path : match.project)
         var result = Candidate(id: id, path: path, category: match.category, safety: match.safety,
@@ -211,7 +227,7 @@ struct Reclaim {
                                    : match.command?(TerminalText.quoted(path)) ?? remove,
                                advice: match.advice, modified: modified, inUse: activity.map { _ in use != nil },
                                sharedBlocks: match.shared, usage: usage, mark: mark, folder: folder,
-                               unread: hazard?.hasPrefix("Not all") == true)
+                               unread: unseen, project: match.project, worktree: match.worktree)
         let unread = folder && (item.unfinished || item.issueCount > 0)
             ? "Not all of it could be read. Look before removing." : nil
         let blocked = unread ?? hazard ?? use
@@ -226,7 +242,7 @@ struct Reclaim {
         }
         if match.category == "Simulators", let devices = Simulator.list(run) {
             // Only the devices kept in this folder.
-            let devices = devices.filter { present(path + "/" + $0.udid, folder: true) }
+            let devices = devices.filter { Self.present(path + "/" + $0.udid, folder: true) }
             result.devices = devices.sorted { ($0.bytes, $1.udid) > ($1.bytes, $0.udid) }
             let gone = devices.filter { !$0.available }
             let effect = gone.isEmpty ? "nothing: no device is unavailable"
@@ -281,7 +297,7 @@ struct Reclaim {
         if above.contains(where: { $0.hasSuffix(".app") || $0 == "Library" || $0 == "Applications"
             || $0.hasPrefix(".") && $0 != ".worktrees" }) { return nil }
         let parent = (path as NSString).deletingLastPathComponent
-        func beside(_ file: String) -> Bool { present(parent + "/" + file, folder: false) }
+        func beside(_ file: String) -> Bool { Self.present(parent + "/" + file, folder: false) }
         switch name {
         case "node_modules" where beside("package.json"):
             return Match(category: "JavaScript dependencies", safety: .rebuildable,
@@ -290,14 +306,14 @@ struct Reclaim {
             return Match(category: "Next.js build output", safety: .rebuildable, advice: "The next build makes it.", project: parent)
         // Cargo marks its own output; a folder of that name may be anything.
         case "target" where beside("Cargo.toml") && ["CACHEDIR.TAG", ".rustc_info.json"].contains(where: {
-            present(path + "/" + $0, folder: false) }):
+            Self.present(path + "/" + $0, folder: false) }):
             return Match(category: "Cargo build output", safety: .rebuildable,
                          advice: "The next build compiles from scratch.", project: parent)
         case ".build" where beside("Package.swift"):
             return Match(category: "Swift build output", safety: .rebuildable,
                          advice: "The next build compiles from scratch.", project: parent)
         case ".venv", "venv":
-            guard present(path + "/pyvenv.cfg", folder: false) else { return nil }
+            guard Self.present(path + "/pyvenv.cfg", folder: false) else { return nil }
             let listed = beside("pyproject.toml") || beside("requirements.txt")
             return Match(category: "Python environment", safety: listed ? .rebuildable : .review,
                          manual: !listed,

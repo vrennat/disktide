@@ -391,24 +391,23 @@ enum AgentCommand {
                 }
             }
             let activity = Activity.now(context.run)
-            var rows = [Entry]()
+            let rows: [Entry]
             var seen = Set<[UInt64]>(), found = [Candidate]()
             for tree in trees {
                 found += Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
                                     home: context.home, elsewhere: context.elsewhere, activity: activity,
                                     run: context.run, now: context.now).candidates(&seen)
             }
-            // Checked once everything has been looked through, just before reporting.
-            for var item in found {
-                item.confirm()
-                if item.unread {
-                    partial = true
-                    errors["Unreadable when checked", default: 0] += 1
-                }
-                if let wanted = options.category, item.category.range(of: wanted, options: .caseInsensitive) == nil {
-                    continue
-                }
-                if let wanted = options.safety, item.safety != wanted { continue }
+            func wanted(_ item: Candidate) -> Bool {
+                (options.category.map { item.category.range(of: $0, options: .caseInsensitive) != nil } ?? true)
+                    && (options.safety.map { item.safety == $0 } ?? true)
+            }
+            if found.contains(where: \.unread) { (partial, errors["Unreadable when checked"]) = (true, found.filter(\.unread).count) }
+            var kept = found.filter(wanted).sorted { ($0.usage[measure], $1.path) > ($1.usage[measure], $0.path) }
+            // Only what is about to be printed needs its command to still hold.
+            let latest = Activity.now(context.run)
+            for index in kept.indices.prefix(options.limit) { kept[index].confirm(latest) }
+            rows = kept.filter(wanted).map { item in
                 var row = Entry(path: item.path, bytes: item.usage[measure], kind: item.folder ? "folder" : "file")
                 row.category = item.category
                 row.safety = item.safety
@@ -418,7 +417,7 @@ enum AgentCommand {
                 row.inUse = item.inUse
                 row.sharedBlocks = item.sharedBlocks ? true : nil
                 row.devices = item.devices
-                rows.append(row)
+                return row
             }
             // What was found outside the home folder counts toward the whole.
             for other in trees.dropFirst() {
@@ -426,7 +425,6 @@ enum AgentCommand {
                 partial = partial || other.partial
                 errors.merge(other.stats.errorCounts, uniquingKeysWith: +)
             }
-            rows.sort { ($0.bytes, $1.path) > ($1.bytes, $0.path) }
             matched = rows.count
             let counted = rows.filter { $0.sharedBlocks != true }
             matchedBytes = counted.reduce(0) { $0 + $1.bytes }

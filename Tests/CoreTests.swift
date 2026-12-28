@@ -742,11 +742,23 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             // Swapped after it was looked through.
             var candidate = Candidate(id: 0, path: extra.path + "/tmp/twin", category: "", safety: .rebuildable,
                                       command: "rm", advice: "", mark: FileMark(extra.appendingPathComponent("tmp/twin")))
-            candidate.confirm()
+            var unused = Set<[UInt64]>()
+            candidate.modified = Reclaim.inspect(candidate.path, project: nil, worktree: false, &unused).modified
+            var deep = candidate
+            candidate.confirm(Activity())
             try expect(candidate.command != nil, "unchanged")
+            var opened = candidate
+            opened.confirm(Activity(open: [candidate.path + "/x"]))
+            try expect(opened.command == nil && opened.inUse == true, "opened meanwhile")
+            try write("extra/tmp/twin/sub/repo/.git/HEAD", 2)   // Deep inside, the folder itself unchanged since.
+            deep.mark = FileMark(extra.appendingPathComponent("tmp/twin"))
+            var older = [timeval(tv_sec: 1_000_000, tv_usec: 0), timeval(tv_sec: 1_000_000, tv_usec: 0)]
+            utimes(extra.appendingPathComponent("tmp/twin/sub/repo/.git/HEAD").path, &older)
+            deep.confirm(Activity())
+            try expect(deep.command == nil, "changed deeper down")
             try manager.removeItem(at: extra.appendingPathComponent("tmp/twin"))
             try manager.createDirectory(at: extra.appendingPathComponent("tmp/twin"), withIntermediateDirectories: false)
-            candidate.confirm()
+            candidate.confirm(Activity())
             try expect(candidate.command == nil && candidate.safety == .review, "swapped")
             for (status, merged) in [(1, true), (128, false)] as [(Int32, Bool)] {
                 let answer = Worktree.merged(extra.path + "/done", { arguments, _ in
