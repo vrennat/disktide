@@ -86,18 +86,19 @@ private func paint(_ lines: [String], graphics: String = "") {
 
 enum Terminal {
     static func run(_ arguments: [String]) -> Int32 {
-        guard arguments.count <= 1, arguments.first?.hasPrefix("-") != true else {
-            fputs("usage: disktide [folder]\n", stderr)
+        var rest = arguments
+        var select: String?   // A name to put the cursor on, for `disktide show`.
+        if let at = rest.firstIndex(of: "--select"), rest.indices.contains(at + 1) {
+            select = rest[at + 1]
+            rest.removeSubrange(at...(at + 1))
+        }
+        guard rest.count <= 1, rest.first?.hasPrefix("-") != true else {
+            fputs("usage: disktide [folder]  (disktide help lists the commands)\n", stderr)
             return 2
         }
-        // The scanner never follows links, so follow one given as the folder.
-        let given = arguments.first ?? FileManager.default.currentDirectoryPath
-        let resolved = realpath(given, nil)
-        defer { free(resolved) }
-        let url = URL(fileURLWithPath: resolved.map { String(cString: $0) } ?? given, isDirectory: true)
-        var directory = ObjCBool(false)
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
-            fputs("disktide: not a folder: \(TerminalText.clean(url.path))\n", stderr)
+        let given = rest.first ?? FileManager.default.currentDirectoryPath
+        guard let url = AgentCommand.folder(given) else {
+            fputs("disktide: not a folder: \(TerminalText.clean(given))\n", stderr)
             return 1
         }
         var saved = termios()
@@ -118,11 +119,11 @@ enum Terminal {
             emit("\u{1B}[?1006l\u{1B}[?1003l\u{1B}[?1000l\u{1B}[?25h\u{1B}[?1049l")
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved)
         }
-        loop(url)
+        loop(url, select: select)
         return 0
     }
 
-    private static func loop(_ root: URL) {
+    private static func loop(_ root: URL, select: String?) {
         let palette = TerminalPalette(truecolor: ["truecolor", "24bit"].contains(
             ProcessInfo.processInfo.environment["COLORTERM"] ?? ""))
         var measure = Measure.allocated
@@ -136,6 +137,7 @@ enum Terminal {
         var job: ScanJob? = saved == nil ? ScanJob(root, measure) : nil
         var state: TerminalState? = saved.map { TerminalState(tree: $0.tree) }
         var screen: TerminalScreen?
+        var select = select
         var size = (0, 0)
         var dirty = true
         var status: String?
@@ -182,6 +184,17 @@ enum Terminal {
                 cell = CellSize(width: Int(window.ws_xpixel / window.ws_col), height: Int(window.ws_ypixel / window.ws_row))
             }
             if let text = notice.take() { status = text; dirty = true }
+
+            if let name = select, var current = state {
+                if let row = current.ids.firstIndex(where: { current.tree.items[$0].name == name }) {
+                    current.move(row - current.cursor)
+                } else {
+                    status = "Not in this scan. Press r to scan again."
+                }
+                state = current
+                select = nil
+                dirty = true
+            }
 
             // Load what the active tab asks for, once the selection settles.
             let looking = state?.peek(width: size.0, height: size.1).map {

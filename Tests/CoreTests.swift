@@ -92,6 +92,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("terminal status and title", terminalStatus),
             ("preview tabs follow the selection until kept", previewTabs),
             ("preview reads text safely and refuses what it should not read", previewFiles),
+            ("agent commands report sizes, files and candidates without writing", agentCommands),
             ("preview helper returns content and is killed when it stalls", previewHelper),
             ("preview panel fits, clicks and places pictures", previewScreen),
             ("tall terminals show the selection beside the chart", peeking),
@@ -552,6 +553,86 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                 try Data("x".utf8).write(to: url)
                 try expect(!FilePreview.openable(url), "never opened: \(name)")
             }
+        }
+    }
+
+    private static func agentCommands() throws {
+        try fixture { root in
+            let manager = FileManager.default
+            let home = root.appendingPathComponent("home"), cache = root.appendingPathComponent("cache")
+            func write(_ path: String, _ size: Int) throws {
+                let url = home.appendingPathComponent(path)
+                try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(repeating: 1, count: size).write(to: url)
+            }
+            try write("code/web/package.json", 2)
+            try write("code/web/node_modules/a/big.js", 300_000)
+            try write("code/loose/node_modules/a.js", 200_000)     // No project beside it.
+            try write("code/it's rust/Cargo.toml", 2)
+            try write("code/it's rust/target/debug/bin", 400_000)
+            try write(".vscode/x/package.json", 2)
+            try write(".vscode/x/node_modules/a.js", 200_000)      // An installed extension.
+            try write("Library/Caches/some.app/blob", 250_000)
+            try write("Library/Caches/com.apple.thing/blob", 250_000)
+            try write("Downloads/Tool.dmg", 150_000)
+            try write("notes/old.mov", 500_000)
+            var past = [timeval(tv_sec: 1_000_000, tv_usec: 0), timeval(tv_sec: 1_000_000, tv_usec: 0)]
+            utimes(home.appendingPathComponent("notes/old.mov").path, &past)
+
+            var output = [String](), errors = [String]()
+            var context = AgentCommand.Context()
+            context.home = home.path
+            context.cache = cache
+            context.directory = home.path
+            context.environment = [:]
+            context.out = { output.append($0) }
+            context.error = { errors.append($0) }
+            func json(_ arguments: [String]) throws -> [String: Any] {
+                output = []
+                let status = AgentCommand.run(arguments + ["--json"], context)
+                try expect(status == 0, "\(arguments): \(status) \(errors)")
+                return try JSONSerialization.jsonObject(with: Data(output.joined().utf8)) as! [String: Any]
+            }
+            func entries(_ report: [String: Any]) -> [[String: Any]] { report["entries"] as! [[String: Any]] }
+            func paths(_ report: [String: Any]) -> [String] {
+                entries(report).map { String(($0["path"] as! String).dropFirst(home.path.count + 1)) }
+            }
+            let before = try manager.subpathsOfDirectory(atPath: home.path).sorted()
+
+            let reclaim = try json(["reclaim", "--min", "100k"])
+            try expect(Set(paths(reclaim)) == ["code/web/node_modules", "code/it's rust/target",
+                                                "Library/Caches/some.app", "Downloads/Tool.dmg"],
+                       "candidates: \(paths(reclaim))")
+            let commands = entries(reclaim).compactMap { $0["command"] as? String }
+            try expect(commands.contains("cargo clean --manifest-path '\(home.path)/code/it'\\''s rust/Cargo.toml'"),
+                       "quoted: \(commands)")
+            try expect(commands.count == 3, "an installer gets no command")
+
+            let scan = try json(["scan", "--depth", "2", "--limit", "2"])
+            try expect(entries(scan).count == 2 && entries(scan)[0]["children"] != nil, "two levels")
+            try expect(scan["ageSeconds"] != nil && scan["partial"] as? Bool == false, "complete")
+
+            // A folder inside a saved scan is answered from it.
+            try Data(repeating: 1, count: 900_000).write(to: home.appendingPathComponent("code/later.bin"))
+            try expect(try paths(json(["files", "code", "--limit", "1"])) != ["code/later.bin"], "saved scan")
+            try expect(try paths(json(["files", "code", "--limit", "1", "--fresh"])) == ["code/later.bin"], "fresh")
+            try manager.removeItem(at: home.appendingPathComponent("code/later.bin"))
+            try expect(try !paths(json(["files", "code"])).contains("code/later.bin"), "a removed file is dropped")
+
+            try expect(try paths(json(["files", "--older-than", "30"])) == ["notes/old.mov"], "age")
+            try expect(try paths(json(["files", "--name", "*.DMG"])) == ["Downloads/Tool.dmg"], "name")
+
+            output = []
+            try expect(AgentCommand.run(["reclaim", "--min", "100k"], context) == 0, "text")
+            try expect(output.joined().contains("Nothing was removed."), "says so")
+            output = []
+            try expect(AgentCommand.run(["show", "notes/old.mov"], context) == 0, "show outside Rex")
+            try expect(output.joined().contains("--select old.mov"), output.joined())
+            try expect(AgentCommand.run(["scan", "--bogus"], context) == 2, "usage")
+            try expect(AgentCommand.run(["scan", "nowhere"], context) == 1, "no folder")
+            try expect(AgentCommand.run(["files", "--min", "lots"], context) == 2, "bad size")
+            try expect(AgentOptions.bytes("1.5GB") == 1_500_000_000 && AgentOptions.bytes("-1") == nil, "sizes")
+            try expect(try manager.subpathsOfDirectory(atPath: home.path).sorted() == before, "nothing changed")
         }
     }
 

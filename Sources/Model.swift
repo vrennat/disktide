@@ -132,6 +132,26 @@ struct DiskTree: Sendable {
     }
 }
 
+extension DiskTree {
+    var outcome: String {
+        switch end {
+        case .cancelled: "Cancelled"
+        case .memory: "Memory limit reached"
+        case .complete: stats.issues == 0 ? "Scan complete" : "Partial scan"
+        }
+    }
+    var warning: String {
+        switch end {
+        case .cancelled: return "Scan cancelled. Sizes reflect only the entries visited."
+        case .memory: return "Identity index budget reached. Sizes are partial. Scan a smaller folder."
+        case .complete:
+            if let reason = items[0].problem { return "Partial scan · \(reason)" }
+            let count = stats.issues
+            return "Partial scan · \(count.formatted()) " + (count == 1 ? "entry had an error." : "entries had errors.")
+        }
+    }
+}
+
 struct Navigation {
     private(set) var history = [0]
     private(set) var selection: Int?

@@ -7,6 +7,7 @@ import AppKit
         }
         // Before NSApplication, so terminal mode gets no Dock icon or window.
         if let folders = Command.terminalArguments(CommandLine.arguments) {
+            if let first = folders.first, AgentCommand.names.contains(first) { exit(AgentCommand.run(folders)) }
             exit(Terminal.run(folders))
         }
         let app = NSApplication.shared

@@ -39,6 +39,22 @@ sudo ln -s /Applications/DiskTide.app/Contents/MacOS/DiskTide /usr/local/bin/dis
 
 Arrows or `hjkl` move, Return opens a folder or previews a file, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Hover over a slice or row to see its name, size and share without moving the selection. Click a folder to open it or a file to select it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns. Hover needs a terminal that reports pointer motion (mode 1003). Without it, clicks and keys still work.
 
+### For scripts and agents
+
+The same command answers without opening anything, as text or as one JSON object:
+
+```sh
+disktide reclaim --json                 # build output and caches under your home, with how to remove each
+disktide scan ~/Developer --depth 2     # largest folders
+disktide files --min 500MB --older-than 90
+disktide show ~/Downloads/old.iso       # open it in DiskTide in a new Rex tab
+disktide help
+```
+
+These commands never remove or change anything. `reclaim` marks each candidate `rebuildable`, `redownloadable` or `review`, and gives a shell-quoted command where one is known to fit. Run it only after checking that you no longer need what it removes. A scan under ten minutes old is reused, including for folders inside it; `--fresh` scans again. `--timeout` bounds a scan (exit status 3, with partial totals). A folder named like a command needs a path, such as `disktide ./scan`.
+
+To tell an agent about it, one line is enough: "Use `disktide help` to find what is taking disk space; ask me before removing anything."
+
 ### Previews
 
 Space, Return on a file, or a second click opens a preview panel where the chart was. It follows the selection. Return again keeps the file open in a tab while you move on, and Left and Right switch tabs when there are several. `x` closes a tab, Escape or Space closes the panel, and `z` gives it the whole width.
@@ -53,11 +69,11 @@ On a tall terminal, the selected file also shows under the list, beside the char
 | Video and audio | A frame, the length and the size in pixels |
 | Anything else | The macOS thumbnail if there is one, otherwise the first 512 bytes in hex |
 
-Wheel, Page Up, Page Down, `J` and `K` scroll. `O` opens the file in its default app, `f` shows it in Finder, `c` copies its path, quoted for a shell where it needs to be, and `p` shows it. Only pictures, video, audio, PDFs, plain text, source, `.docx`, `.xlsx`, `.pptx` and iWork documents open this way. Scripts, programs, web pages, older and macro-enabled Office formats, online-only files and everything else stay in Finder.
+Wheel, Page Up, Page Down, `J` and `K` scroll. `O` opens the file in its default app, `f` shows it in Finder, `c` copies its path, quoted for a shell where it needs to be, and `p` shows it. Only pictures, video, audio, PDFs, plain text, source, `.docx`, `.xlsx`, `.pptx` and iWork documents open this way. `.doc`, `.xls`, `.ppt` and OpenDocument files can hold macros, so they open on a second `O`. Scripts, programs, web pages, macro-enabled Office formats, online-only files and everything else stay in Finder.
 
 Pictures, and the ring chart itself, use the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), which Rex supports. Other terminals get a coarse version drawn with half-block characters. In Rex, `O` uses `rex open` so the file opens on the computer you are sitting at. That needs Remote Control turned on in Rex. Without it, a session that did not come over SSH opens the file on the Mac running DiskTide.
 
-The preview is the one place DiskTide reads file contents, and only for a file you select or open. It reads regular files, does not follow links, and never reads an online-only file, since that would download it. Control characters are removed before text reaches the terminal. Images, PDFs and video are decoded by macOS.
+The preview is the one place DiskTide reads file contents, and only for a file you select or open. It reads regular files, does not follow links, and never reads an online-only file, since that would download it. Control characters are removed before text reaches the terminal. Images, PDFs and video are decoded by macOS, in a second DiskTide process that is stopped if it takes more than 20 seconds.
 
 The tab title follows the open folder. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, also show when a scan is running, finished, failed or waiting on a folder that macOS has not opened. DiskTide reports itself as `disktide`.
 
@@ -95,7 +111,7 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
 
 ```sh
-./test.sh       # 39 core tests with small real fixtures and scripted errors
+./test.sh       # 41 core tests with small real fixtures and scripted errors
 ./build.sh      # optimized app for the current Mac architecture
 ./smoke.sh      # direct and Launch Services launches in the background
 ./preview.sh    # offscreen view checks and four PNGs under .build/previews
