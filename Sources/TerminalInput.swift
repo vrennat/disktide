@@ -14,8 +14,9 @@ enum Key: Equatable {
 // Pointer motion arrives fast enough that reads often end inside a sequence.
 // The parser keeps its place between reads: parsed early, its ESC would go back
 // a folder and the "m" ending a button release would switch the measure.
-// What it holds is bounded, and nothing inside a graphics reply is ever a key,
-// however slowly the reply arrives.
+// What it holds is bounded, and nothing that reads as the graphics reply is ever
+// a key, however slowly it arrives. A byte the reply cannot hold ends it, so a
+// reply cut short does not swallow what is typed after it.
 struct KeyParser {
     private enum State {
         case ground, escape
@@ -29,6 +30,9 @@ struct KeyParser {
     private var body = [UInt8]()   // Of a reply or sequence, never past `longest`.
     private var overflowed = false
     private var stalls = 0
+    // Until the terminal has answered, a lone ESC may be the start of its reply
+    // and is not yet taken for the key.
+    var negotiating = false
     var held: Int { body.count }
     var waiting: Bool { [.escape, .underscore, .sequence].contains(state) }
 
@@ -76,7 +80,7 @@ struct KeyParser {
         case .reply:
             if byte == 27 {
                 state = .replyEscape
-            } else if byte < 32 {   // No reply holds these, so it was lost.
+            } else if !continuesReply(byte) {   // So the rest was lost.
                 state = .ground
                 take(byte, into: &result)
             } else {
@@ -97,12 +101,26 @@ struct KeyParser {
                 state = .escape
             } else if (0x40...0x7E).contains(byte) {
                 keep(byte)
+                // The answer about the device, asked for after the graphics one.
+                if byte == UInt8(ascii: "c") && body.first == UInt8(ascii: "?") { negotiating = false }
                 if !overflowed, let key = Self.key(String(decoding: body, as: UTF8.self)) { result.append(key) }
                 begin(.ground)
             } else {
                 keep(byte)
             }
         }
+    }
+
+    // The reply to the query is OK, or a code in capitals, a colon and any text.
+    private func continuesReply(_ byte: UInt8) -> Bool {
+        guard byte >= 32, byte != 127 else { return false }
+        if overflowed { return true }
+        let text = String(decoding: body + [byte], as: UTF8.self)
+        let start = "i=\(TerminalGraphics.queryID);"
+        if (start + "OK").hasPrefix(text) { return true }
+        guard text.hasPrefix(start + "E") else { return false }
+        let code = text.dropFirst(start.count)
+        return code.contains(":") || code.allSatisfy { $0.isUppercase || $0.isNumber || $0 == "_" }
     }
 
     private mutating func begin(_ next: State) {
@@ -117,7 +135,7 @@ struct KeyParser {
     // Nothing followed, so a held ESC was the key itself.
     mutating func flush() -> [Key] {
         switch state {
-        case .escape:
+        case .escape where !negotiating:
             state = .orphan
             return [.escape]
         case .underscore, .sequence:

@@ -721,19 +721,38 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         }
         var long = KeyParser()
         let flood = [UInt8](repeating: UInt8(ascii: "O"), count: 100_000)
-        try expect(long.feed(Array("\u{1B}_G".utf8) + flood).isEmpty && long.held <= KeyParser.longest, "bounded reply")
+        try expect(long.feed(Array("\u{1B}_Gi=31;EINVAL:".utf8) + flood).isEmpty && long.held <= KeyParser.longest,
+                   "bounded reply")
         try expect(long.feed(Array("\u{1B}\\q".utf8)) == [.char("q")], "and then keys again")
         var endless = KeyParser()
         let digits = [UInt8](repeating: UInt8(ascii: "1"), count: 100_000)
         try expect(endless.feed(Array("\u{1B}[".utf8) + digits).isEmpty && endless.held <= KeyParser.longest,
                    "bounded sequence")
         try expect(endless.feed(Array("~q".utf8)) == [.char("q")], "an overlong sequence is dropped")
+        // A pause after any byte of the reply, while the answer is awaited.
+        let answer = Array("\u{1B}_Gi=31;OK\u{1B}\\\u{1B}[?62c".utf8)
+        for split in 1..<12 {
+            var waiting = KeyParser()
+            waiting.negotiating = true
+            var got = waiting.feed(Array(answer[..<split]))
+            for _ in 0..<200 { got += waiting.flush() }
+            got += waiting.feed(Array(answer[split...]))
+            try expect(got == [.graphics] && !waiting.negotiating, "awaited, paused at \(split): \(got)")
+        }
+        // A reply cut short gives the keyboard back.
+        for cut in ["\u{1B}_G", "\u{1B}_Gi=", "\u{1B}_Gi=31;", "\u{1B}_Gi=31;O", "\u{1B}_Gi=31;OK", "\u{1B}_Gi=31;EIN"] {
+            var short = KeyParser()
+            _ = short.feed(Array(cut.utf8))
+            for _ in 0..<200 { _ = short.flush() }
+            try expect(short.feed(Array("q".utf8)) == [.char("q")], "after \(cut.dropFirst())")
+        }
         var lost = KeyParser()
         try expect(lost.feed(Array("\u{1B}_Gi=\u{3}".utf8)) == [.char("\u{3}")], "Control-C gets out")
 
         try expect(TerminalText.quoted("/a/b.txt") == "/a/b.txt", "plain stays plain")
         try expect(TerminalText.quoted("/a/my file; x") == "'/a/my file; x'", "quoted")
         try expect(TerminalText.quoted("/a/it's $(x)") == "'/a/it'\\''s $(x)'", "quote inside")
+        try expect(TerminalText.quoted("/a/'\u{301};x") == "'/a/'\\''\u{301};x'", "quote under an accent")
         try expect(TerminalText.width("❤️1️⃣") == 4, "emoji form is wide")
 
         let root = Script(1, [("a.txt", file(11, 80, 40000)), ("❤️❤️❤️❤️❤️❤️❤️❤️.txt", file(12, 8, 100))])

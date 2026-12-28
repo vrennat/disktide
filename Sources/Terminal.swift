@@ -161,7 +161,9 @@ enum Terminal {
         var measure = Measure.allocated
         let saves = DispatchGroup()
         defer { saves.wait() }   // Quitting must not cut a save short.
-        paint(["Opening \(TerminalText.clean(root.path))…"])
+        var first = winsize()
+        _ = ioctl(STDOUT_FILENO, UInt(TIOCGWINSZ), &first)
+        paint([TerminalText.fit("Opening \(root.path)…", Int(first.ws_col))])
         let saved = SavedScan.load(root)
         var savedAt = saved?.date
         var job: ScanJob? = saved == nil ? ScanJob(root, measure) : nil
@@ -195,7 +197,10 @@ enum Terminal {
             loading?.cancel()
             if let sent { emit(TerminalGraphics.delete(id: sent.id)) }
         }
-        emit(TerminalGraphics.query)
+        // Every terminal answers about its device, after any graphics reply.
+        emit(TerminalGraphics.query + "\u{1B}[c")
+        parser.negotiating = true
+        let asked = ContinuousClock.now
         emit(TerminalTitle.sequence(titled))
         func report(_ status: ProgramStatus) {
             if status != reported { emit(status.sequence); reported = status }
@@ -211,6 +216,7 @@ enum Terminal {
             if window.ws_col > 0, window.ws_row > 0, window.ws_xpixel >= window.ws_col, window.ws_ypixel >= window.ws_row {
                 cell = CellSize(width: Int(window.ws_xpixel / window.ws_col), height: Int(window.ws_ypixel / window.ws_row))
             }
+            if ContinuousClock.now - asked > .seconds(10) { parser.negotiating = false }
             if let text = notice.take() { status = text; dirty = true }
 
             // Load what the active tab asks for, once the selection settles.
@@ -278,11 +284,12 @@ enum Terminal {
                         TerminalText.fit("\(["|", "/", "-", "\\"][spin % 4]) \(progress.entries.formatted()) entries · "
                             + "\(ByteText.short(progress.usage[measure])) · \(progress.issues) errors", size.0),
                         "\u{1B}[2m" + TerminalText.fit(progress.current, size.0) + "\u{1B}[0m",
-                        stalled ? "Not moving: a folder is not responding. Press esc to see which." : "",
+                        TerminalText.fit(stalled ? "Not moving: a folder is not responding. Press esc to see which." : "",
+                                         size.0),
                     ]
                     lines += progress.leaders.map {
-                        TerminalText.fit(ByteText.short($0.usage[measure]), 10, right: true) + "  "
-                            + TerminalText.fit($0.name + ($0.ongoing ? " (scanning)" : ""), size.0 - 12)
+                        TerminalText.fit(TerminalText.fit(ByteText.short($0.usage[measure]), 10, right: true) + "  "
+                                         + $0.name + ($0.ongoing ? " (scanning)" : ""), size.0)
                     }
                     lines += ["", "\u{1B}[2m" + TerminalText.fit("esc stop and browse partial result  q quit", size.0)]
                     paint(Array(lines.prefix(size.1)))

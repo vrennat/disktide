@@ -119,17 +119,10 @@ enum FilePreview {
         }
         if !head.contains(0) { return text(head, url: url, total: Int64(file.info.st_size), base: base) }
         if Task.isCancelled { return dropped }
-        if let picture = await thumbnail(url, side: side), same(url, as: file) {
+        if let picture = await thumbnail(file, named: url.pathExtension, side: side) {
             return PreviewContent(meta: base, body: .picture(picture))
         }
         return PreviewContent(meta: base, body: .text(hex(head.prefix(512)), truncated: head.count > 512))
-    }
-
-    // Quick Look takes only a path, so what it drew counts only if the path
-    // still leads to the file that was checked.
-    private static func same(_ url: URL, as file: OpenFile) -> Bool {
-        guard let now = OpenFile(url) else { return false }
-        return now.info.st_dev == file.info.st_dev && now.info.st_ino == file.info.st_ino
     }
 
     private static func text(_ data: Data, url: URL, total: Int64, base: String) -> PreviewContent {
@@ -260,8 +253,18 @@ enum FilePreview {
         return PreviewContent(meta: meta + " · O plays", body: .picture(PreviewPicture(image: frame)))
     }
 
-    private static func thumbnail(_ url: URL, side: Int) async -> PreviewPicture? {
-        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side),
+    // Quick Look takes only a path, so it gets a private copy of the bytes that
+    // were checked, never the name in the scanned folder.
+    private static func thumbnail(_ file: OpenFile, named suffix: String, side: Int) async -> PreviewPicture? {
+        guard file.info.st_size <= peekLimit, let data = file.read(limit: Int(peekLimit)) else { return nil }
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appendingPathComponent("DiskTide-thumbnail-\(UUID())", isDirectory: true)
+        guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+        defer { try? manager.removeItem(at: folder) }
+        let copy = folder.appendingPathComponent("file").appendingPathExtension(suffix)
+        guard (try? data.write(to: copy)) != nil, !Task.isCancelled else { return nil }
+        let request = QLThumbnailGenerator.Request(fileAt: copy, size: CGSize(width: side, height: side),
                                                    scale: 1, representationTypes: .thumbnail)
         let found = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
         return found.map { PreviewPicture(image: $0.cgImage) }

@@ -101,7 +101,14 @@ enum TerminalText {
     // A path as one shell word, so pasting it runs nothing its name says.
     static func quoted(_ path: String) -> String {
         let plain = path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-+,:@%".contains($0)) }
-        return plain ? path : "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        if plain { return path }
+        // By scalar: a quote joined to an accent is still a quote to the shell.
+        var word = String.UnicodeScalarView("'".unicodeScalars)
+        for scalar in path.unicodeScalars {
+            if scalar == "'" { word.append(contentsOf: "'\\''".unicodeScalars) } else { word.append(scalar) }
+        }
+        word.append("'")
+        return String(word)
     }
 
     private static func width(_ c: Character) -> Int {
