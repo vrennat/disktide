@@ -740,19 +740,19 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         let answer = Array("\u{1B}_Gi=31;OK\u{1B}\\\u{1B}[?62c".utf8)
         for split in 1..<12 {
             var waiting = KeyParser()
-            waiting.negotiating = true
+            waiting.owed = 1
             var got = waiting.feed(Array(answer[..<split]))
             for _ in 0..<200 { got += waiting.flush() }
             got += waiting.feed(Array(answer[split...]))
-            try expect(got == [.graphics] && !waiting.negotiating, "awaited, paused at \(split): \(got)")
+            try expect(got == [.graphics] && waiting.owed == 0, "awaited, paused at \(split): \(got)")
         }
         // A reply cut short: the stall asks again, and that answer frees the keys.
         let device = Array("\u{1B}[?62c".utf8)
-        for negotiating in [true, false] {
+        for owed in [1, 0] {
             for cut in ["\u{1B}_", "\u{1B}_G", "\u{1B}_Gi=31;OK", "\u{1B}_Gi=31;EINVAL:", "\u{1B}_Gi=31;OK\u{1B}",
                         "\u{1B}[", "\u{1B}[?6"] {
                 var short = KeyParser()
-                short.negotiating = negotiating
+                short.owed = owed
                 _ = short.feed(Array(cut.utf8))
                 for _ in 0..<KeyParser.patience { try expect(short.flush().isEmpty, "waits") }
                 try expect(short.takeProbe() && !short.takeProbe(), "asks once: \(cut.dropFirst())")
@@ -761,10 +761,22 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             }
         }
         var pressed = KeyParser()
-        pressed.negotiating = true
+        pressed.owed = 1
         _ = pressed.feed([27])
         for _ in 0..<KeyParser.patience { _ = pressed.flush() }
         try expect(pressed.takeProbe() && pressed.feed(device) == [.escape], "Escape while awaiting")
+        // Two answers owed: the second is as guarded as the first.
+        for split in 1..<device.count {
+            var both = KeyParser()
+            both.owed = 1
+            _ = both.feed(Array(device[..<1]))
+            for _ in 0..<KeyParser.patience { _ = both.flush() }
+            try expect(both.takeProbe(), "asked again")
+            var got = both.feed(Array(device[1...]) + Array(device[..<split]))
+            for _ in 0..<KeyParser.patience - 1 { got += both.flush() }
+            got += both.feed(Array(device[split...]))
+            try expect(got.isEmpty && both.owed == 0, "second answer paused at \(split): \(got)")
+        }
         var other = KeyParser()
         try expect(other.feed(Array("\u{1B}_Gi=5,p=1;OK\u{1B}\\".utf8)).isEmpty, "any framed reply is swallowed")
         var lost = KeyParser()

@@ -33,15 +33,17 @@ struct KeyParser {
     private var stalls = 0
     private var stuck = false
     static let patience = 80   // Flushes, about two seconds.
-    // Until the terminal has answered, a lone ESC may be the start of its reply
-    // and is not yet taken for the key.
-    var negotiating = false
+    // Device queries not yet answered. While any is owed, a lone ESC may be the
+    // start of an answer and is not yet taken for the key.
+    var owed = 0
     var held: Int { body.count }
     var waiting: Bool { ![.ground, .orphan, .orphanUnderscore].contains(state) }
     // True once for each stall: the caller then asks about the device.
     mutating func takeProbe() -> Bool {
-        defer { stuck = false }
-        return stuck
+        guard stuck else { return false }
+        stuck = false
+        owed += 1
+        return true
     }
 
     mutating func feed(_ bytes: [UInt8]) -> [Key] {
@@ -112,7 +114,7 @@ struct KeyParser {
             } else if (0x40...0x7E).contains(byte) {
                 keep(byte)
                 // The answer about the device, asked for after the graphics one.
-                if byte == UInt8(ascii: "c") && body.first == UInt8(ascii: "?") { negotiating = false }
+                if byte == UInt8(ascii: "c") && body.first == UInt8(ascii: "?") { owed = max(0, owed - 1) }
                 if !overflowed, let key = Self.key(String(decoding: body, as: UTF8.self)) { result.append(key) }
                 begin(.ground)
             } else {
@@ -132,7 +134,7 @@ struct KeyParser {
 
     // Nothing followed, so a held ESC was the key itself.
     mutating func flush() -> [Key] {
-        if state == .escape && !negotiating {
+        if state == .escape && owed == 0 {
             state = .orphan
             return [.escape]
         }

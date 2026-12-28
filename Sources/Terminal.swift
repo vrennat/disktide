@@ -200,7 +200,7 @@ enum Terminal {
         }
         // Every terminal answers about its device, after any graphics reply.
         emit(TerminalGraphics.query + "\u{1B}[c")
-        parser.negotiating = true
+        parser.owed = 1
         emit(TerminalTitle.sequence(titled))
         func report(_ status: ProgramStatus) {
             if status != reported { emit(status.sequence); reported = status }

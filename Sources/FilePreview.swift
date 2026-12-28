@@ -284,11 +284,11 @@ enum FilePreview {
                 guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])) != nil else { return nil }
                 let copy = folder.appendingPathComponent("file").appendingPathExtension(suffix)
-                folders.insert(folder)
                 guard (try? data.write(to: copy)) != nil else {
                     try? manager.removeItem(at: folder)
                     return nil
                 }
+                folders.insert(folder)
                 return copy
             }
         }
