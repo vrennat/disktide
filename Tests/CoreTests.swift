@@ -86,6 +86,11 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("terminal hover previews without selecting and agrees with clicks", terminalHover),
             ("terminal chart matches the window's grouping and rests in full color", terminalColors),
             ("terminal status and title", terminalStatus),
+            ("preview tabs follow the selection until kept", previewTabs),
+            ("preview reads text safely and refuses what it should not read", previewFiles),
+            ("preview panel fits, clicks and places pictures", previewScreen),
+            ("graphics reply split at every byte is never typed keys", graphicsReply),
+            ("highlighting keeps every character", highlighting),
             ("saved scan round trip and damaged files", savedScan),
             ("disktide command link and arguments", command)
         ]
@@ -432,6 +437,179 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         try expect(parser.feed(Array("\u{1B}[<0;-9223372036854775808;1M\u{1B}[<0;99999999;1M".utf8)).isEmpty, "absurd cells")
     }
 
+    private static func previewTabs() throws {
+        let a = URL(fileURLWithPath: "/a"), b = URL(fileURLWithPath: "/b"), c = URL(fileURLWithPath: "/c")
+        var tabs = PreviewTabs()
+        tabs.follow(a, note: nil)
+        tabs.follow(b, note: nil)
+        try expect(tabs.tabs.map(\.url) == [b], "an unkept tab is replaced")
+        tabs.keep()
+        tabs.follow(c, note: nil)
+        try expect(tabs.tabs.map(\.url) == [b, c] && tabs.active == 1, "a kept tab stays")
+        tabs.follow(b, note: nil)
+        try expect(tabs.tabs.count == 2 && tabs.active == 0, "an open file is not opened twice")
+        tabs.cycle(-1)
+        try expect(tabs.current?.url == c, "tabs wrap")
+        tabs.turn(9, pages: 3)
+        tabs.scroll(by: -4, limit: 10)
+        try expect(tabs.current?.page == 2 && tabs.current?.scroll == 0, "page and scroll stay in range")
+        tabs.close(0)
+        try expect(tabs.tabs.map(\.url) == [c] && tabs.active == 0, "close before the active tab")
+        tabs.close(0)
+        try expect(!tabs.isOpen && tabs.current == nil, "closing the last tab closes the panel")
+    }
+
+    private static func load(_ url: URL, page: Int = 0) -> PreviewContent {
+        final class Box: @unchecked Sendable { var value: PreviewContent? }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.value = await FilePreview.load(url, page: page, pixels: 200)
+            done.signal()
+        }
+        done.wait()
+        return box.value!
+    }
+
+    private static func previewFiles() throws {
+        try fixture { root in
+            let code = root.appendingPathComponent("a.swift")
+            try Data("let x = 1\t// \u{1B}]52;c;aGk=\u{7}\r\nsecond\n".utf8).write(to: code)
+            guard case .text(let lines, let truncated) = load(code).body else { return try expect(false, "text") }
+            let all = lines.flatMap { $0 }.map(\.text).joined()
+            try expect(lines.count == 2 && !truncated, "two lines")
+            try expect(!all.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }, "no control bytes: \(all)")
+            try expect(lines[0].first == Span(text: "let", ink: .keyword), "keyword")
+
+            let long = root.appendingPathComponent("long.txt")
+            try Data(String(repeating: "x\n", count: FilePreview.lineLimit + 5).utf8).write(to: long)
+            guard case .text(let capped, true) = load(long).body else { return try expect(false, "capped") }
+            try expect(capped.count == FilePreview.lineLimit, "line limit")
+
+            let pipe = root.appendingPathComponent("pipe.txt")
+            try expect(mkfifo(pipe.path, 0o600) == 0, "mkfifo")
+            let link = root.appendingPathComponent("link.txt")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: code)
+            for url in [pipe, link] {
+                guard case .note = load(url).body else { return try expect(false, "not read: \(url)") }
+                try expect(!FilePreview.openable(url), "not openable: \(url)")
+            }
+
+            let image = root.appendingPathComponent("p.png")
+            let context = FilePreview.bitmap(width: 40, height: 20)!
+            try TerminalGraphics.png(context.makeImage()!)!.write(to: image)
+            let shown = load(image)
+            guard case .picture = shown.body else { return try expect(false, "image") }
+            try expect(shown.meta.hasSuffix("40 × 20"), shown.meta)
+
+            try expect(FilePreview.openable(image), "images open")
+            for name in ["a.swift", "n.md", "d.pdf", "v.mp4", "t.csv"] {
+                let url = root.appendingPathComponent("open-\(name)")
+                try Data("x".utf8).write(to: url)
+                try expect(FilePreview.openable(url), "opens: \(name)")
+            }
+            let typed = root.appendingPathComponent("m.ts")
+            try Data("const a = 1\n".utf8).write(to: typed)
+            guard case .text = load(typed).body else { return try expect(false, "TypeScript is text") }
+            for name in ["run.command", "run.sh", "run.py", "x.webloc", "tool", "a.jnlp", "a.mobileconfig", "a.ics",
+                         "a.html", "a.svg", "a.webarchive", "a.xlsm", "a.app", "a.pkg", "a.dmg", "a.jar"] {
+                let url = root.appendingPathComponent(name)
+                try Data("x".utf8).write(to: url)
+                try expect(!FilePreview.openable(url), "never opened: \(name)")
+            }
+        }
+    }
+
+    private static func previewScreen() throws {
+        setlocale(LC_CTYPE, "en_US.UTF-8")   // As terminal mode does, for wcwidth.
+        let root = Script(1, [("big\u{1B}[2J.txt", file(11, 80, 40000)), ("small", file(12, 8, 100))])
+        var state = TerminalState(tree: run(root))
+        state.followSelection()
+        let text = PreviewContent(meta: "Text · 1 KB",
+                                  body: .text((1...100).map { [Span(text: "line \($0) 漢字" + String(repeating: "漢", count: $0),
+                                                                     ink: .string)] }, truncated: false))
+        let picture = PreviewContent(meta: "PNG", body: .picture(PreviewPicture(
+            image: FilePreview.bitmap(width: 400, height: 200)!.makeImage()!)))
+        func plain(_ line: String) -> String {
+            line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        }
+        for content in [text, picture, PreviewContent(meta: "x", body: .note("A note"))] {
+            for (width, height) in [(160, 40), (72, 12), (60, 20), (10, 6), (0, 0)] {
+                for graphics in [false, true] {
+                    let view = PreviewView(tabs: state.preview, content: content, graphics: graphics)
+                    let screen = TerminalScreen(&state, width: width, height: height, palette: TerminalPalette(),
+                                                preview: view)
+                    try expect(screen.lines.count <= height, "fits height")
+                    for line in screen.lines {
+                        try expect(!plain(line).contains("\u{1B}"), "no injected escapes")
+                        try expect(TerminalText.width(plain(line)) <= width || width < 20, "\(width): \(plain(line))")
+                    }
+                    if let place = screen.picture {
+                        try expect(graphics && place.column + place.columns <= width
+                                   && place.row + place.rows <= height - 2, "picture inside the panel")
+                    }
+                }
+            }
+        }
+        var many = PreviewTabs()
+        for n in 0..<12 {
+            many.follow(URL(fileURLWithPath: "/a-rather-long-name-\(n).txt"), note: nil)
+            many.keep()
+        }
+        for width in 8...140 {
+            let panel = PreviewPanel(PreviewView(tabs: many, content: text), width: width, height: 10,
+                                     palette: TerminalPalette())
+            for line in panel.lines {
+                try expect(TerminalText.width(plain(line)) == width, "panel \(width): \(plain(line))")
+            }
+        }
+        let screen = TerminalScreen(&state, width: 160, height: 40, palette: TerminalPalette(),
+                                    preview: PreviewView(tabs: state.preview, content: text))
+        try expect(screen.layout.chart == nil && screen.maxScroll > 0, "panel replaces the chart")
+        let column = screen.layout.panel!.column
+        let close = screen.layout.panel!.hits[0].close
+        try expect(screen.layout.target(column: column + 1, row: 2) == .tab(0), "tab")
+        try expect(screen.layout.target(column: column + close, row: 2) == .closeTab(0), "close")
+        try expect(screen.layout.target(column: column + 1, row: 10) == .preview, "body")
+        try expect(screen.layout.target(column: 1, row: 2) == .row(state.ids[0]), "list stays")
+        let narrow = TerminalScreen(&state, width: 60, height: 20, palette: TerminalPalette(),
+                                    preview: PreviewView(tabs: state.preview, content: text))
+        try expect(narrow.layout.panel!.column == 0 && narrow.layout.rows.isEmpty, "narrow shows only the panel")
+    }
+
+    private static func graphicsReply() throws {
+        let bytes = Array("\u{1B}_Gi=31;OK\u{1B}\\q".utf8)
+        for cut in 0...bytes.count {
+            var parser = KeyParser()
+            let got = parser.feed(Array(bytes[..<cut])) + parser.feed(Array(bytes[cut...]))
+            try expect(got == [.graphics, .char("q")], "split at \(cut): \(got)")
+        }
+        for cut in 2..<bytes.count - 1 {   // A pause partway through the reply.
+            var slow = KeyParser()
+            var got = slow.feed(Array(bytes[..<cut]))
+            got += slow.flush()
+            got += slow.flush()
+            got += slow.feed(Array(bytes[cut...]))
+            try expect(got == [.graphics, .char("q")], "paused at \(cut): \(got)")
+        }
+        var alt = KeyParser()
+        try expect(alt.feed(Array("\u{1B}_q".utf8)) == [.escape, .char("_"), .char("q")], "Alt underscore")
+        try expect(alt.feed(Array("\u{1B}_Gi=\u{1B}[A".utf8)) == [.up], "a lost reply gives way")
+        var parser = KeyParser()
+        try expect(parser.feed(Array("\u{1B}_Gi=31;EINVAL:no\u{1B}\\".utf8)).isEmpty, "an error is not support")
+        let sent = TerminalGraphics.transmit(Data(repeating: 1, count: 9000), id: 7)
+        try expect(sent.components(separatedBy: "\u{1B}_G").count == 4 && sent.contains("m=0;"), "chunked")
+    }
+
+    private static func highlighting() throws {
+        let lines = ["/* open", "still */ let a = \"q\\\"x\" // end", "n = 0x1F", "\"unterminated \\"]
+        for ext in ["swift", "py", "sql", "md", "json", "html", "zzz"] {
+            let result = Syntax(extension: ext, name: "f").highlight(lines)
+            try expect(result.map { $0.map(\.text).joined() } == lines, "\(ext) lost text")
+        }
+        let swift = Syntax(extension: "swift", name: "f").highlight(lines)
+        try expect(swift[1][0] == Span(text: "still */", ink: .comment), "block comment carries over")
+    }
+
     private static func terminalHover() throws {
         let child = Script(2, [("big", file(11, 80, 40000)), ("crumb", file(15, 0, 1))])
         let root = Script(1, [("dir", folder(2)), ("mid", folder(3)), ("small", file(12, 8, 100))],
@@ -468,6 +646,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                 case .hole:
                     kinds.insert("hole")
                     try expect(over.lines == idle.lines, "nowhere to go back to")
+                case .tab, .closeTab, .preview: try expect(false, "no preview is open")
                 }
             }
         }

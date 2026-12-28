@@ -9,6 +9,7 @@ struct TerminalState {
     var cursor = 0
     var scroll = 0
     var picked: Int?   // A file clicked in the chart, at any depth.
+    var preview = PreviewTabs()
 
     var ids: [Int] { tree.items[navigation.current].order(measure) }
     var selected: Int? { ids.indices.contains(cursor) ? ids[cursor] : nil }
@@ -28,6 +29,7 @@ struct TerminalState {
         case .row(let id) where tree.items[id].kind == .folder: open(id)
         case .row(let id):
             if let row = ids.firstIndex(of: id) { move(row - cursor) }
+        case .tab, .closeTab, .preview: break
         }
     }
     mutating func open(_ id: Int) {
@@ -46,6 +48,18 @@ struct TerminalState {
         let trail = tree.trail(from)
         cursor = ids.firstIndex(where: trail.contains) ?? 0
         scroll = 0
+    }
+    // The preview shows whatever is selected, without reading anything that
+    // the scan did not count as a file.
+    mutating func followSelection() {
+        guard let id = picked ?? selected else { return }
+        let item = tree.items[id]
+        let note: String? = switch item.kind {
+        case .file, .duplicate: nil
+        case .folder: "Folder · \(tree.detail(id)). Return opens it."
+        default: tree.detail(id)
+        }
+        preview.follow(tree.url(id), note: note)
     }
     mutating func toggleMeasure() {
         let keep = selected
@@ -224,6 +238,8 @@ enum TerminalTarget: Equatable {
     case slice(Sector)
     case row(Int)   // An item in the list.
     case hole       // The middle of the chart, which goes back up.
+    case tab(Int), closeTab(Int)
+    case preview    // Anywhere else in the preview panel.
 }
 
 // What is under each cell. Hover and click both ask here, so they always agree.
@@ -232,9 +248,15 @@ struct TerminalLayout {
     let chart: TerminalChart?   // Drawn at column 0, row `top`.
     let listColumn: Int
     let rows: [Int]             // Items in view, from row `top` down.
+    var panel: (column: Int, hits: [PreviewPanel.TabHit])? = nil
 
     func target(column: Int, row: Int) -> TerminalTarget? {
         let line = row - Self.top
+        if let panel, column >= panel.column, line >= 0 {
+            let x = column - panel.column
+            guard line == 0, let index = panel.hits.firstIndex(where: { $0.columns.contains(x) }) else { return .preview }
+            return x == panel.hits[index].close ? .closeTab(index) : .tab(index)
+        }
         if let chart, column < chart.columns {
             if let sector = chart.hit(column: column, row: line) { return .slice(sector) }
             return chart.inHole(column: column, row: line) ? .hole : nil
@@ -248,9 +270,12 @@ struct TerminalScreen {
     let lines: [String]
     let layout: TerminalLayout
     let hover: TerminalTarget?
+    var picture: PicturePlace? = nil   // In screen cells.
+    var maxScroll = 0                  // Of the preview.
 
     init(_ state: inout TerminalState, width: Int, height: Int, palette: TerminalPalette,
-         status: String? = nil, age: String? = nil, pointer: (column: Int, row: Int)? = nil) {
+         status: String? = nil, age: String? = nil, pointer: (column: Int, row: Int)? = nil,
+         preview shownPanel: PreviewView? = nil) {
         let tree = state.tree
         let focus = state.navigation.current
         let folder = tree.items[focus]
@@ -262,15 +287,22 @@ struct TerminalScreen {
         state.scroll = max(0, min(state.scroll, ids.count - body, state.cursor))
         if state.cursor >= state.scroll + body { state.scroll = state.cursor - body + 1 }
 
-        let chartWidth = width >= 72 && body >= 8 ? min(width * 55 / 100, body * 2) : 0
+        // The preview takes the chart's room and goes to the right of the list.
+        // Too narrow for both, or zoomed, it takes the whole width.
+        let split = shownPanel.map { !$0.zoomed && width >= 72 } ?? false
+        let sideList = split ? max(30, min(60, width * 32 / 100)) : 0
+        let panelColumn = shownPanel == nil ? width : split ? sideList + 2 : 0
+        let panel = shownPanel.map { PreviewPanel($0, width: width - panelColumn, height: body, palette: palette) }
+        let chartWidth = shownPanel == nil && width >= 72 && body >= 8 ? min(width * 55 / 100, body * 2) : 0
         let chart = chartWidth > 0
             ? TerminalChart(columns: chartWidth, rows: body,
                             rings: Rings(tree: tree, focus: focus, measure: state.measure))
             : nil
         let listColumn = chart == nil ? 0 : chartWidth + 2
-        let listWidth = max(0, width - listColumn)
-        let layout = TerminalLayout(chart: chart, listColumn: listColumn,
-                                    rows: Array(ids.dropFirst(state.scroll).prefix(body)))
+        let listWidth = shownPanel == nil ? max(0, width - listColumn) : sideList
+        var layout = TerminalLayout(chart: chart, listColumn: listColumn,
+                                    rows: listWidth > 0 ? Array(ids.dropFirst(state.scroll).prefix(body)) : [])
+        if let panel { layout.panel = (panelColumn, panel.hits) }
         let hover = pointer.flatMap { layout.target(column: $0.column, row: $0.row) }
 
         let total = folder.usage[state.measure]
@@ -312,7 +344,7 @@ struct TerminalScreen {
             hoverRow = id
             preview(id)
         case .hole? where state.navigation.canGoBack: label.append("click to go back")
-        case .hole?, nil: break
+        case .hole?, .tab?, .closeTab?, .preview?, nil: break
         }
         // A row is always selected, so only pointing at something fades the rest.
         let drawn = chart?.lines(highlight: highlight, dim: hoverDetail != nil || picked != nil, palette: palette,
@@ -329,7 +361,8 @@ struct TerminalScreen {
         for row in 0..<body {
             var line = chart == nil ? "" : drawn[row] + "  "
             let index = state.scroll + row
-            if ids.indices.contains(index) {
+            if listWidth == 0 {
+            } else if ids.indices.contains(index) {
                 let id = ids[index]
                 let item = tree.items[id]
                 let bytes = item.usage[state.measure]
@@ -348,14 +381,31 @@ struct TerminalScreen {
             } else if row == 0 && ids.isEmpty {
                 line += TerminalText.fit(folder.problem ?? "Folder is empty", listWidth)
             }
+            if let panel {
+                // Pad short list rows so the panel starts in its column.
+                if split {
+                    let used = ids.indices.contains(index) ? sideList
+                        : row == 0 && ids.isEmpty ? sideList : 0
+                    line += String(repeating: " ", count: panelColumn - used)
+                }
+                line += panel.lines[row]
+            }
             lines.append(line)
         }
         let detail = hoverDetail ?? status ?? (picked ?? state.selected).map(describe) ?? ""
         lines.append("\u{1B}[2m" + TerminalText.fit(detail, width) + "\u{1B}[0m")
-        lines.append("\u{1B}[2m" + TerminalText.fit(
-            "↑↓ select  ⏎/→ open  ← back  m size  o Finder  r rescan  q quit", width) + "\u{1B}[0m")
+        lines.append("\u{1B}[2m" + TerminalText.fit(shownPanel == nil
+            ? "↑↓ select  ⏎/→ open  ← back  space preview  m size  o Finder  r rescan  q quit"
+            : "esc close · f show in Finder · c copy path · p show path · O open · ←/→ tabs · ⏎ keep · z zoom", width)
+            + "\u{1B}[0m")
         self.lines = Array(lines.prefix(max(0, height)))
         self.layout = layout
         self.hover = hover
+        if let panel {
+            maxScroll = panel.maxScroll
+            picture = panel.picture
+            picture?.column += panelColumn
+            picture?.row += TerminalLayout.top
+        }
     }
 }

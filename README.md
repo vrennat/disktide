@@ -37,7 +37,25 @@ sudo mkdir -p /usr/local/bin
 sudo ln -s /Applications/DiskTide.app/Contents/MacOS/DiskTide /usr/local/bin/disktide
 ```
 
-Arrows or `hjkl` move, Return opens a folder, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Hover over a slice or row to see its name, size and share without moving the selection. Click a folder to open it or a file to select it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns. Hover needs a terminal that reports pointer motion (mode 1003). Without it, clicks and keys still work.
+Arrows or `hjkl` move, Return opens a folder or previews a file, Left goes back, `m` switches Allocated and Logical, `o` shows the selection in Finder, `r` rescans, `q` quits. Escape stops a scan and keeps the partial result. Hover over a slice or row to see its name, size and share without moving the selection. Click a folder to open it or a file to select it. Click the middle of the chart to go back. Terminal mode allows up to 2 GiB of row detail, against 288 MiB in the window app, so large home folders are not collapsed into Summarized entries. The chart is hidden below 72 columns. Hover needs a terminal that reports pointer motion (mode 1003). Without it, clicks and keys still work.
+
+### Previews
+
+Space, Return on a file, or a second click opens a preview panel where the chart was. It follows the selection. Return again keeps the file open in a tab while you move on, and Left and Right switch tabs when there are several. `x` closes a tab, Escape or Space closes the panel, and `z` gives it the whole width.
+
+| File | Shown |
+| --- | --- |
+| Text and code | Line numbers and simple highlighting of comments, strings, numbers and keywords. The first 512 KB or 5,000 lines. |
+| Images | The picture |
+| PDF | One page at a time. `[` `]` or Page Up and Page Down turn pages. |
+| Video and audio | A frame, the length and the size in pixels |
+| Anything else | The macOS thumbnail if there is one, otherwise the first 512 bytes in hex |
+
+Wheel, Page Up, Page Down, `J` and `K` scroll. `O` opens the file in its default app, `f` shows it in Finder, `c` copies its path and `p` shows it. Only pictures, video, audio, PDFs, plain text, source and office documents open this way. Scripts, programs, web pages, macro-enabled documents, online-only files and everything else stay in Finder.
+
+Pictures use the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), which Rex supports. Other terminals get a coarse version drawn with half-block characters. In Rex, `O` uses `rex open` so the file opens on the computer you are sitting at. That needs Remote Control turned on in Rex. Without it, a session that did not come over SSH opens the file on the Mac running DiskTide.
+
+The preview is the one place DiskTide reads file contents, and only for a file you choose. It reads regular files, does not follow links, and never reads an online-only file, since that would download it. Control characters are removed before text reaches the terminal. Images, PDFs and video are decoded by macOS.
 
 The tab title follows the open folder. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, also show when a scan is running, finished, failed or waiting on a folder that macOS has not opened. DiskTide reports itself as `disktide`.
 
@@ -55,7 +73,7 @@ Both views sum **regular files** under the chosen root, including hidden files a
 Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A share divides the row’s bytes by the current folder’s measured bytes in the selected view. Values are rounded for display. A dash denotes a skipped or unknown size, or an undefined share when the total is zero. An actual measured zero displays as 0 B.
 
 - The first regular-file name seen for each device and inode gets the bytes, including when the file has other links outside the selection. Additional hard links point to the first path and add nothing. Enumeration order can change attribution between sibling folders.
-- Local APFS scans read metadata in batches with `getattrlistbulk`. Allocation uses `ATTR_FILE_ALLOCSIZE` in bytes and logical size uses `ATTR_FILE_DATALENGTH`. Compressed or dataless files, missing fields, mount points and exceptional entries fall back to `fstatat` with `AT_SYMLINK_NOFOLLOW`. Other filesystems use the original stream and stat path. An unsupported first batch falls back to a fresh directory stream. A later read failure preserves the accepted pages and reports a partial scan. Directory opens use read-only descriptors and `O_NOFOLLOW`. Each opened child is checked against its observed device and inode. Prefetched folders are checked again by name before use. Symbolic links, repeated directory identities, sockets, FIFOs, device nodes and other special entries contribute no bytes. File data is never opened for scanning.
+- Local APFS scans read metadata in batches with `getattrlistbulk`. Allocation uses `ATTR_FILE_ALLOCSIZE` in bytes and logical size uses `ATTR_FILE_DATALENGTH`. Compressed or dataless files, missing fields, mount points and exceptional entries fall back to `fstatat` with `AT_SYMLINK_NOFOLLOW`. Other filesystems use the original stream and stat path. An unsupported first batch falls back to a fresh directory stream. A later read failure preserves the accepted pages and reports a partial scan. Directory opens use read-only descriptors and `O_NOFOLLOW`. Each opened child is checked against its observed device and inode. Prefetched folders are checked again by name before use. Symbolic links, repeated directory identities, sockets, FIFOs, device nodes and other special entries contribute no bytes. File data is never opened for scanning. Terminal mode previews read the file you choose.
 - The root establishes the filesystem device. Entries on another `st_dev` are marked as skipped mounts. Scan that volume separately. The startup disk can span multiple APFS volumes. Selecting a specific data folder can cover content excluded when starting at the system root. Separate scans have independent identity tables and should not be added together.
 - A completed scan can have intentional exclusions. Errors, interrupted enumeration, invalid names, unreadable directories, cancellation, an overflow or a full identity index produce a visible partial scan. Retained bytes describe the entries actually measured. No bytes are inferred for missing entries.
 
@@ -75,7 +93,7 @@ Display units are decimal (1 KB = 1,000 bytes, 1 GB = 1,000,000,000 bytes). A sh
 Use the existing Xcode toolchain and a logged-in macOS desktop. The scripts use `xcrun swiftc` in Swift 6 mode, system frameworks, `iconutil` and local ad hoc signing. They install nothing and perform no dependency resolution. The scripts check for at least 6 GiB available and at most 512 MiB in `.build` before and between major steps. These checks are guards, not a filesystem quota. Generated modules and temporary test fixtures stay under `.build`.
 
 ```sh
-./test.sh       # 30 core tests with small real fixtures and scripted errors
+./test.sh       # 35 core tests with small real fixtures and scripted errors
 ./build.sh      # optimized app for the current Mac architecture
 ./smoke.sh      # direct and Launch Services launches in the background
 ./preview.sh    # offscreen view checks and four PNGs under .build/previews

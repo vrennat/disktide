@@ -42,11 +42,77 @@ private func emit(_ text: String) {
     }
 }
 
-private func paint(_ lines: [String]) {
+// Loads one preview off the main loop. A newer one cancels it.
+private final class PreviewJob: @unchecked Sendable {
+    struct Request: Equatable {
+        let url: URL
+        let page: Int
+        let pixels: Int
+    }
+    struct Result {
+        let content: PreviewContent
+        let png: Data?
+    }
+    let request: Request
+    private let lock = NSLock()
+    private var result: Result?
+    private var task: Task<Void, Never>?
+
+    init(_ request: Request, graphics: Bool) {
+        self.request = request
+        task = Task.detached(priority: .userInitiated) { [self] in
+            let content = await FilePreview.load(request.url, page: request.page, pixels: request.pixels)
+            var png: Data?
+            if graphics, case .picture(let picture) = content.body, !Task.isCancelled {
+                png = TerminalGraphics.png(picture.image)
+            }
+            lock.withLock { result = Result(content: content, png: png) }
+        }
+    }
+    func cancel() { task?.cancel() }
+    var finished: Result? { lock.withLock { result } }
+}
+
+// Opening from Rex goes to the computer the user sits at, which can differ
+// from the one holding the file. Rex refuses with its Remote Control setting
+// off, so a session that did not come over SSH then opens the file here.
+private func openFile(_ url: URL, later: @escaping @Sendable (String) -> Void) -> String {
+    let name = TerminalText.clean(url.lastPathComponent)
+    guard FilePreview.openable(url) else { return "Not opened: online only, or a type that could run something. Press f for Finder." }
+    let environment = ProcessInfo.processInfo.environment
+    let openHere: @Sendable () -> String = {
+        NSWorkspace.shared.open(url) ? "Opened \(name)" : "Could not open \(name)"
+    }
+    guard environment["REX_BLOCK"] != nil else { return openHere() }
+    let remote = environment["SSH_CONNECTION"] != nil
+    let failed: @Sendable () -> Void = {
+        later(remote ? "Not opened: turn on Remote Control in Rex under Settings > General."
+              : openHere() + " on this Mac (Rex Remote Control is off)")
+    }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = ["rex", "open", url.path]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { if $0.terminationStatus != 0 { failed() } }
+    do { try process.run() } catch { return openHere() }
+    return "Opening \(name)…"
+}
+
+// A status that arrives from another thread.
+private final class Notice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    func set(_ text: String) { lock.withLock { value = text } }
+    func take() -> String? { lock.withLock { defer { value = nil }; return value } }
+}
+
+private func paint(_ lines: [String], graphics: String = "") {
     // Synchronized update avoids flicker where the terminal supports it.
     var frame = "\u{1B}[?2026h\u{1B}[H"
     frame += lines.map { "\u{1B}[0m\u{1B}[2K" + $0 }.joined(separator: "\r\n")
-    emit(frame + "\u{1B}[J\u{1B}[?2026l")
+    emit(frame + "\u{1B}[J" + graphics + "\u{1B}[?2026l")
 }
 
 enum Terminal {
@@ -109,6 +175,21 @@ enum Terminal {
         var pointer: (column: Int, row: Int)?   // Nil once the keyboard takes over.
         var reported: ProgramStatus?
         var titled = root.path
+        var graphics = false
+        var zoomed = false
+        var kept = PreviewTabs()   // Open tabs, while a rescan runs.
+        var loading: PreviewJob?
+        var shown: (request: PreviewJob.Request, result: PreviewJob.Result)?
+        var wanted: (request: PreviewJob.Request, since: ContinuousClock.Instant)?
+        var sent: (request: PreviewJob.Request, id: Int)?   // The picture the terminal holds.
+        var picture = 0
+        let firstPicture = Int(getpid()) % 100_000 * 1000 + 1000
+        let notice = Notice()
+        defer {
+            loading?.cancel()
+            if let sent { emit(TerminalGraphics.delete(id: sent.id)) }
+        }
+        emit(TerminalGraphics.query)
         emit(TerminalTitle.sequence(titled))
         func report(_ status: ProgramStatus) {
             if status != reported { emit(status.sequence); reported = status }
@@ -118,13 +199,42 @@ enum Terminal {
             var window = winsize()
             _ = ioctl(STDOUT_FILENO, UInt(TIOCGWINSZ), &window)
             let now = (Int(window.ws_col), Int(window.ws_row))
-            if now != size { size = now; dirty = true; emit("\u{1B}[2J") }
+            // Clearing the screen drops pictures, so send the next one again.
+            if now != size { size = now; dirty = true; sent = nil; emit("\u{1B}[2J") }
+            var cell = CellSize()
+            if window.ws_col > 0, window.ws_row > 0, window.ws_xpixel >= window.ws_col, window.ws_ypixel >= window.ws_row {
+                cell = CellSize(width: Int(window.ws_xpixel / window.ws_col), height: Int(window.ws_ypixel / window.ws_row))
+            }
+            if let text = notice.take() { status = text; dirty = true }
+
+            // Load what the active tab asks for, once the selection settles.
+            if let tab = state?.preview.current, tab.note == nil {
+                // Twice the cell size keeps pictures sharp on dense screens.
+                let request = PreviewJob.Request(url: tab.url, page: tab.page,
+                                                 pixels: max(size.0 * cell.width, size.1 * cell.height) * 2)
+                if wanted?.request != request { wanted = (request, .now); dirty = true }
+                if shown?.request != request, loading?.request != request,
+                   let wanted, ContinuousClock.now - wanted.since > .milliseconds(80) {
+                    loading?.cancel()
+                    loading = PreviewJob(request, graphics: graphics)
+                }
+                if let running = loading, let result = running.finished {
+                    shown = (running.request, result)
+                    loading = nil
+                    dirty = true
+                }
+            } else {
+                loading?.cancel()
+                loading = nil
+                wanted = nil
+            }
 
             if let running = job {
                 let (progress, result) = running.snapshot
                 if let result {
                     job = nil
-                    state = TerminalState(tree: result, measure: measure)
+                    state = TerminalState(tree: result, measure: measure, preview: kept)
+                    kept = PreviewTabs()
                     savedAt = nil
                     // Only a scan that opened its folder and finished replaces a saved one.
                     let failure = result.items[0].problem
@@ -163,11 +273,37 @@ enum Terminal {
                 }
             }
             if dirty, job == nil, var current = state {
+                var view: PreviewView?
+                var ready: PreviewJob.Result?
+                if let tab = current.preview.current {
+                    if let note = tab.note {
+                        ready = .init(content: PreviewContent(meta: "Not read", body: .note(note)), png: nil)
+                    } else if shown?.request.url == tab.url {
+                        ready = shown?.result   // Keeps the last page up while the next one loads.
+                    }
+                    view = PreviewView(tabs: current.preview, content: ready?.content,
+                                       graphics: graphics, cell: cell, zoomed: zoomed)
+                }
                 let next = TerminalScreen(&current, width: size.0, height: size.1, palette: palette, status: status,
-                                          age: savedAt.map { TerminalText.age(since: $0) }, pointer: pointer)
+                                          age: savedAt.map { TerminalText.age(since: $0) }, pointer: pointer,
+                                          preview: view)
                 state = current
                 screen = next
-                paint(next.lines)
+                var drawing = ""
+                if let place = next.picture, let png = ready?.png, let request = shown?.request {
+                    if sent?.request != request {
+                        if let sent { drawing += TerminalGraphics.delete(id: sent.id) }
+                        picture += 1
+                        sent = (request, firstPicture + picture % 1000)
+                        drawing += TerminalGraphics.transmit(png, id: firstPicture + picture % 1000)
+                    }
+                    drawing += TerminalGraphics.place(id: sent!.id, column: place.column, row: place.row,
+                                                      fit: (place.columns, place.rows, place.byWidth))
+                } else if let old = sent {
+                    drawing += TerminalGraphics.delete(id: old.id)
+                    sent = nil
+                }
+                paint(next.lines, graphics: drawing)
                 dirty = false
                 let folder = current.tree.url(current.navigation.current).path
                 if folder != titled { emit(TerminalTitle.sequence(folder)); titled = folder }
@@ -176,7 +312,8 @@ enum Terminal {
 
             var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
             var input = [Key]()
-            if poll(&waiting, 1, parser.waiting ? 25 : 100) > 0 {
+            let idle = loading == nil && (wanted == nil || wanted?.request == shown?.request)
+            if poll(&waiting, 1, parser.waiting ? 25 : idle ? 100 : 20) > 0 {
                 var buffer = [UInt8](repeating: 0, count: 4096)
                 let count = read(STDIN_FILENO, &buffer, buffer.count)
                 if count <= 0 { return }
@@ -189,52 +326,126 @@ enum Terminal {
                     job?.cancel()
                     return
                 }
+                if key == .graphics {
+                    // Anything already loaded has no picture data: load it again.
+                    graphics = true
+                    shown = nil
+                    loading = nil
+                    wanted = nil
+                    dirty = true
+                    continue
+                }
                 if let running = job {
                     if key == .escape { running.cancel() }
                     continue
                 }
                 guard var current = state else { continue }
                 report(.idle)   // The result has been seen.
+                var overPanel = false
                 switch key {
                 case .hover(let column, let row):
                     pointer = (column, row)
                     // Most motion stays on one target and needs no new frame.
                     if let screen, screen.layout.target(column: column, row: row) != screen.hover { dirty = true }
                     continue
-                case .click(let column, let row), .wheel(_, let column, let row): pointer = (column, row)
+                case .click(let column, let row), .wheel(_, let column, let row):
+                    pointer = (column, row)
+                    switch screen?.layout.target(column: column, row: row) {
+                    case .preview?, .tab?, .closeTab?: overPanel = true
+                    default: break
+                    }
                 default: pointer = nil
                 }
                 status = nil
                 dirty = true
                 let page = max(1, size.1 - 5)
+                let open = current.preview.isOpen
+                let pages = shown?.result.content.pages ?? 1
+                // The file that keys act on: the open preview, or the selection.
+                let target = current.preview.current?.url
+                    ?? current.tree.url(current.picked ?? current.selected ?? current.navigation.current)
+                func scroll(_ delta: Int) { current.preview.scroll(by: delta, limit: screen?.maxScroll ?? 0) }
+                // Page keys turn a PDF's pages and scroll anything else.
+                func read(_ delta: Int) {
+                    if pages > 1 { current.preview.turn(delta, pages: pages) }
+                    else { scroll(delta * page) }
+                }
+                func activate() {
+                    guard let id = current.picked ?? current.selected else { return }
+                    if current.tree.items[id].kind == .folder {
+                        current.open(id)
+                        if current.preview.isOpen { current.followSelection() }
+                    } else {
+                        // The first Return shows the file, the next keeps its tab.
+                        if current.preview.current?.url == current.tree.url(id) { current.preview.keep() }
+                        current.followSelection()
+                    }
+                }
+                var moved = false
                 switch key {
-                case .up, .char("k"): current.move(-1)
-                case .down, .char("j"): current.move(1)
-                case .wheel(let delta, _, _): current.move(delta)
-                case .pageUp: current.move(-page)
-                case .pageDown: current.move(page)
-                case .home, .char("g"): current.move(-current.ids.count)
-                case .end, .char("G"): current.move(current.ids.count)
-                case .enter, .right, .char("l"):
-                    if let id = current.picked ?? current.selected { current.open(id) }
-                case .left, .escape, .char("h"): current.back()
+                case .up, .char("k"): current.move(-1); moved = true
+                case .down, .char("j"): current.move(1); moved = true
+                case .wheel(let delta, _, _):
+                    if overPanel { scroll(delta) } else { current.move(delta); moved = true }
+                case .pageUp: if open { read(-1) } else { current.move(-page) }
+                case .pageDown: if open { read(1) } else { current.move(page) }
+                case .char("K"): scroll(-1)
+                case .char("J"): scroll(1)
+                case .char("["): current.preview.turn(-1, pages: pages)
+                case .char("]"): current.preview.turn(1, pages: pages)
+                case .home, .char("g"): current.move(-current.ids.count); moved = true
+                case .end, .char("G"): current.move(current.ids.count); moved = true
+                case .enter, .char("l"): activate()
+                case .right: if current.preview.tabs.count > 1 { current.preview.cycle(1) } else { activate() }
+                case .left where current.preview.tabs.count > 1: current.preview.cycle(-1)
+                case .escape where open: current.preview.closeAll()
+                case .left, .escape, .char("h"): current.back(); moved = true
+                case .char(" "): if open { current.preview.closeAll() } else { current.followSelection() }
+                case .char("x"): current.preview.close(current.preview.active)
+                case .char("z"): zoomed.toggle()
                 case .char("m"):
                     current.toggleMeasure()
                     measure = current.measure
+                    moved = true
                 case .char("r"):
                     job = ScanJob(root, measure)
+                    kept = current.preview
                     state = nil
                     screen = nil
+                    shown = nil
+                    wanted = nil
+                    sent = nil
                     emit("\u{1B}[2J")
                     continue
-                case .char("o"):
-                    let target = current.tree.url(current.picked ?? current.selected ?? current.navigation.current)
+                case .char("o"), .char("f"):
                     NSWorkspace.shared.activateFileViewerSelecting([target])
                     status = "Shown in Finder"
+                case .char("O") where open: status = openFile(target) { notice.set($0) }
+                // A newline in a pasted name could run what follows it.
+                case .char("c") where target.path.unicodeScalars.contains(where: {
+                    [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }):
+                    status = "Not copied: the name has control characters"
+                case .char("c"):
+                    // OSC 52 sets the clipboard of the computer showing the terminal.
+                    emit("\u{1B}]52;c;\(Data(target.path.utf8).base64EncodedString())\u{7}")
+                    status = "Path copied"
+                case .char("p"): status = target.path
                 case .click(let column, let row):
-                    if let target = screen?.layout.target(column: column, row: row) { current.click(target) }
+                    guard let hit = screen?.layout.target(column: column, row: row) else { break }
+                    switch hit {
+                    case .tab(let index): current.preview.select(index)
+                    case .closeTab(let index): current.preview.close(index)
+                    case .preview: break
+                    // A second click on a file previews it.
+                    case .row(let id) where current.tree.items[id].kind != .folder && id == current.selected:
+                        current.followSelection()
+                    default:
+                        current.click(hit)
+                        moved = true
+                    }
                 default: break
                 }
+                if moved && current.preview.isOpen { current.followSelection() }
                 state = current
             }
         }
