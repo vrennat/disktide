@@ -18,18 +18,23 @@ enum Tool {
         process.environment = environment
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+        // Git must not fetch, or write to the repository, to answer.
+        process.environment?["GIT_NO_LAZY_FETCH"] = "1"
+        process.environment?["GIT_OPTIONAL_LOCKS"] = "0"
         final class Box: @unchecked Sendable { var data = Data() }
-        let box = Box(), read = DispatchSemaphore(value: 0)
+        let box = Box(), read = DispatchSemaphore(value: 0), ended = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in ended.signal() }
         do { try process.run() } catch { return nil }
         DispatchQueue.global().async {
             box.data = pipe.fileHandleForReading.readDataToEndOfFile()
             read.signal()
         }
-        guard read.wait(timeout: .now() + seconds) == .success else {
+        // One limit for both: it may close its output and stay, or leave it open and go.
+        let limit = DispatchTime.now() + seconds
+        guard read.wait(timeout: limit) == .success, ended.wait(timeout: limit) == .success else {
             kill(process.processIdentifier, SIGKILL)
             return nil
         }
-        process.waitUntilExit()
         return (process.terminationStatus, String(decoding: box.data, as: UTF8.self))
     }
 }
@@ -41,11 +46,12 @@ struct Activity: Sendable {
     var commands = [String]()
 
     static func now(_ run: Runner, own: Int32 = getpid()) -> Activity? {
-        guard let files = run(["lsof", "-nP", "-w", "-Fpfn"], 30), !files.output.isEmpty,
+        guard let files = run(["lsof", "-nP", "-w", "-Fpfn"], 30), files.status == 0, !files.output.isEmpty,
               let processes = run(["ps", "-axww", "-o", "pid=,command="], 15), processes.status == 0 else { return nil }
         var activity = Activity(), mine = false, current = false
         for line in files.output.split(separator: "\n") {
-            let value = String(line.dropFirst())
+            // lsof doubles each backslash.
+            let value = String(line.dropFirst()).replacingOccurrences(of: #"\\"#, with: #"\"#)
             switch line.first {
             case "p": mine = value == String(own)
             case "f": current = value == "cwd"
@@ -112,12 +118,15 @@ enum Worktree {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard link.hasPrefix("gitdir: /"), let end = link.range(of: "/.git/worktrees/") else { return nil }
         let main = String(link[link.index(link.startIndex, offsetBy: 8)..<end.lowerBound])
-        for branch in ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
-                       "refs/heads/main", "refs/heads/master"] {
-            let answer = run(["git", "-c", "core.fsmonitor=false", "-C", path,
-                              "merge-base", "--is-ancestor", "HEAD", branch], 10)
-            if answer?.status == 0 { return main }
+        func git(_ arguments: [String]) -> Int32? {
+            run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", path] + arguments, 10)?
+                .status
         }
+        // Only the branch work is merged into counts, not any that happens to hold it.
+        let branches = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+                        "refs/heads/main", "refs/heads/master"]
+        guard let branch = branches.first(where: { git(["rev-parse", "--verify", "-q", $0]) == 0 }) else { return nil }
+        if git(["merge-base", "--is-ancestor", "HEAD", branch]) == 0 { return main }
         return nil
     }
 }

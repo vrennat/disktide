@@ -174,6 +174,7 @@ enum AgentCommand {
         var matched: Int?   // Nil when counting would mean checking every file.
         var matchedBytes: Int64?
         var totals: [String: Int64]?   // reclaim: bytes by safety, without shared blocks.
+        var alsoScanned: [String]?
         var entries: [Entry]
     }
 
@@ -203,7 +204,8 @@ enum AgentCommand {
             context.error("disktide: \(TerminalText.clean(root.path)): \(problem)")
             return 1
         }
-        let report = report(tree, date, saved, options, context)
+        var cut = timedOut
+        let report = report(tree, date, saved, options, context, &cut)
         if options.json {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -212,7 +214,7 @@ enum AgentCommand {
         } else {
             context.out(text(report))
         }
-        return timedOut ? 3 : report.partial ? 4 : 0
+        return cut ? 3 : report.partial ? 4 : 0
     }
 
     // The scanner never follows links, so follow one given as the folder.
@@ -318,7 +320,8 @@ enum AgentCommand {
         return DiskTree(root: root, items: items, stats: stats, end: tree.end, issues: [])
     }
 
-    private static func report(_ tree: DiskTree, _ date: Date, _ saved: Bool, _ options: AgentOptions, _ context: Context) -> Report {
+    private static func report(_ tree: DiskTree, _ date: Date, _ saved: Bool, _ options: AgentOptions, _ context: Context,
+                               _ timedOut: inout Bool) -> Report {
         let measure = options.measure
         let stamp = ISO8601DateFormatter()
         let base = tree.root.path
@@ -342,6 +345,8 @@ enum AgentCommand {
         var matched: Int?
         var matchedBytes: Int64?
         var totals: [String: Int64]?
+        var also = [String](), total = tree.items[0].usage[measure], partial = tree.partial
+        var errors = tree.stats.errorCounts
         switch options.command {
         case "files":
             var files = [Int]()
@@ -371,7 +376,13 @@ enum AgentCommand {
             if folder(context.home)?.path == base {
                 for extra in context.elsewhere.temporary + [context.elsewhere.clones].compactMap({ $0 })
                 where extra != base && !extra.hasPrefix(base + "/") {
-                    if let root = folder(extra), let other = measured(root, options, context) { trees.append(other.0) }
+                    guard let root = folder(extra) else { continue }
+                    guard let other = measured(root, options, context) else {
+                        timedOut = true
+                        continue
+                    }
+                    timedOut = timedOut || other.2
+                    trees.append(other.0)
                 }
             }
             let activity = Activity.now(context.run)
@@ -385,7 +396,7 @@ enum AgentCommand {
                         continue
                     }
                     if let wanted = options.safety, item.safety != wanted { continue }
-                    var row = Entry(path: item.path, bytes: tree.items[item.id].usage[measure],
+                    var row = Entry(path: item.path, bytes: item.usage[measure],
                                     kind: kind(tree.items[item.id].kind))
                     row.category = item.category
                     row.safety = item.safety
@@ -397,6 +408,13 @@ enum AgentCommand {
                     row.devices = item.devices
                     rows.append(row)
                 }
+            }
+            // What was found outside the home folder counts toward the whole.
+            for other in trees.dropFirst() {
+                also.append(other.root.path)
+                total += other.items[0].usage[measure]
+                partial = partial || other.partial
+                errors.merge(other.stats.errorCounts, uniquingKeysWith: +)
             }
             rows.sort { ($0.bytes, $1.path) > ($1.bytes, $0.path) }
             matched = rows.count
@@ -418,11 +436,13 @@ enum AgentCommand {
             volume = Volume(freeBytes: Int64(space.f_bavail) * block, totalBytes: Int64(space.f_blocks) * block)
         }
         return Report(command: options.command, root: base, measure: measure.rawValue.lowercased(),
-                      totalBytes: tree.items[0].usage[measure], scannedAt: stamp.string(from: date),
-                      ageSeconds: max(0, Int(-date.timeIntervalSinceNow)), partial: tree.partial,
-                      warning: tree.partial ? tree.warning : nil, errors: tree.stats.errorCounts,
+                      totalBytes: total, scannedAt: stamp.string(from: date),
+                      ageSeconds: max(0, Int(-date.timeIntervalSinceNow)), partial: partial,
+                      warning: tree.partial ? tree.warning : partial ? "Partial scan · some entries had errors." : nil,
+                      errors: errors,
                       summarizedEntries: tree.stats.grouped, volume: volume, matched: matched,
-                      matchedBytes: matchedBytes, totals: totals, entries: entries)
+                      matchedBytes: matchedBytes, totals: totals,
+                      alsoScanned: also.isEmpty ? nil : also, entries: entries)
     }
 
     private static func kind(_ kind: ItemKind) -> String {
@@ -445,7 +465,8 @@ enum AgentCommand {
             for entry in entries {
                 var line = size(entry.bytes) + "  " + indent + TerminalText.clean(entry.path)
                     + (entry.kind == "folder" ? "/" : "")
-                if let modified = entry.modified { line += "  (\(modified.prefix(10)))" }
+                if let modified = entry.modified ?? entry.lastModified { line += "  (\(modified.prefix(10)))" }
+                if entry.inUse == true { line += "  in use" }
                 if let safety = entry.safety { line += "  [\(safety.rawValue): \(entry.category ?? "")]" }
                 lines.append(line)
                 if entry.safety != nil {

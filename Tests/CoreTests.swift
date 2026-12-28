@@ -582,6 +582,9 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try write("code/odd/Cargo.toml", 2)
             try write("code/odd/target/.rustc_info.json", 2)
             try write("code/odd/target/src/main.rs", 200_000)
+            try write("code/nb/pyproject.toml", 2)
+            try write("code/nb/.venv/pyvenv.cfg", 2)
+            try write("code/nb/.venv/analysis.ipynb", 200_000)
             try write(".vscode/x/package.json", 2)
             try write(".vscode/x/node_modules/a.js", 200_000)      // An installed extension.
             try write("Library/Caches/some.app/blob", 250_000)
@@ -629,13 +632,14 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             let reclaim = try json(["reclaim", "--min", "100k"])
             try expect(Set(paths(reclaim)) == ["code/web/node_modules", "code/it's rust/target", "code/py/.venv",
                                                 "Library/Caches/some.app", "Library/Caches/JetBrains",
-                                                "Downloads/Tool.dmg", "code/swift/.build", "code/odd/target"],
+                                                "Downloads/Tool.dmg", "code/swift/.build", "code/odd/target",
+                                                "code/nb/.venv"],
                        "candidates: \(paths(reclaim))")
             func entry(_ path: String) -> [String: Any] { entries(reclaim)[paths(reclaim).firstIndex(of: path)!] }
             try expect(entry("code/it's rust/target")["command"] as? String
                        == "rm -rf -- '\(home.path)/code/it'\\''s rust/target'", "removes what was measured")
             for path in ["code/py/.venv", "Library/Caches/JetBrains", "Downloads/Tool.dmg", "code/swift/.build",
-                         "code/odd/target"] {
+                         "code/odd/target", "code/nb/.venv"] {
                 try expect(entry(path)["command"] == nil && entry(path)["safety"] as? String == "review",
                            "left to a person: \(path)")
             }
@@ -683,7 +687,14 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             // Profiles, simulators, temporary leftovers and merged worktrees.
             try write("extra/Library/Caches/tool/profile/Default/Cookies", 200_000)
             try write("extra/Library/Developer/CoreSimulator/Devices/A-1/data", 200_000)
+            try write("extra/Library/Developer/CoreSimulator/Devices/B-2/data", 2)
             try write("extra/tmp/old/blob", 200_000)
+            try write("extra/tmp/mirror/x.git/HEAD", 200_000)
+            try manager.createDirectory(at: home.appendingPathComponent("extra/tmp/mirror/x.git/objects"),
+                                        withIntermediateDirectories: true)
+            try manager.createDirectory(at: home.appendingPathComponent("extra/tmp/mirror/x.git/refs"),
+                                        withIntermediateDirectories: true)
+            try write(#"extra/tmp/odd é\slash/blob"#, 200_000)
             try write("extra/repo/file", 2)
             let extra = home.appendingPathComponent("extra"), repo = extra.appendingPathComponent("repo").path
             for step in [["init", "-q", "-b", "main"], ["add", "file"],
@@ -707,6 +718,16 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try expect((devices["advice"] as! String).contains("would free about 5 B (1 unavailable)")
                        && (devices["devices"] as! [[String: Any]]).first?["name"] as? String == "New phone", "devices")
             try expect(try row("tmp/old")["safety"] as? String == "review", "leftover")
+            try expect(try row("tmp/mirror")["command"] == nil, "a bare repository")
+            // Held open for real: lsof writes this name with a doubled backslash.
+            let odd = extra.appendingPathComponent(#"tmp/odd é\slash/blob"#)
+            let held = open(odd.path, O_RDONLY)
+            // Another process than this one, whose own files are left out.
+            let seen = Activity.now(Tool.run, own: 1)
+            close(held)
+            try expect(seen?.use(of: odd.deletingLastPathComponent().path, project: nil) != nil, "odd name in use")
+            try expect(Activity.now({ _, _ in (1, "p1\nn/x\n") }) == nil, "a failed listing is unknown")
+            try expect(Tool.run(["sh", "-c", "exec >&-; sleep 5"], 0.2) == nil, "bounded after its output")
             try expect((try row("extra/done")["command"] as? String)?
                 .contains("worktree remove -- ") == true, "merged worktree \(try row("extra/done"))")
             try manager.removeItem(at: extra)

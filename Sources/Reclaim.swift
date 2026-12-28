@@ -21,6 +21,7 @@ struct Candidate: Equatable, Sendable {
     var inUse: Bool?             // Nil if that could not be checked.
     var sharedBlocks = false     // Its size is mostly shared with other files.
     var devices: [Simulator]?
+    var usage = Usage()          // As it was when looked through, which the command acts on.
 }
 
 // Places outside the home folder that fill up.
@@ -69,13 +70,13 @@ struct Reclaim {
 
     // Largest first. A match is not searched for further matches.
     func candidates() -> [Candidate] {
-        var found = [Candidate]()
+        var found = [Candidate](), seen = Set<[UInt64]>()   // Hard links counted so far.
         var pending = [(0, Self.plain(tree.root.path))]
         while let (id, path) = pending.popLast() {
             let item = tree.items[id]
             if item.usage[measure] < minimum { continue }
             if let match = match(item, path), present(path, folder: item.kind == .folder) {
-                let candidate = candidate(id, path, match)
+                let candidate = candidate(id, path, match, &seen)
                 // A worktree still being worked in is looked through for its build output.
                 if !match.worktree || candidate.command != nil {
                     found.append(candidate)
@@ -86,7 +87,7 @@ struct Reclaim {
                 pending.append((child, path == "/" ? "/" + tree.items[child].name : path + "/" + tree.items[child].name))
             }
         }
-        return found.sorted { (tree.items[$0.id].usage[measure], $1.path) > (tree.items[$1.id].usage[measure], $0.path) }
+        return found.sorted { ($0.usage[measure], $1.path) > ($1.usage[measure], $0.path) }
     }
 
     // The startup data volume holds the same files under a longer name.
@@ -105,25 +106,43 @@ struct Reclaim {
 
     // What is there now, read after the scan: the newest change, and why the
     // contents need a person, if they do.
-    private func inspect(_ path: String, _ match: Match) -> (modified: Date?, hazard: String?) {
+    private func inspect(_ path: String, _ match: Match,
+                         _ seen: inout Set<[UInt64]>) -> (modified: Date?, hazard: String?, usage: Usage) {
+        let unreadable = "Not all of it could be read. Look before removing."
+        var usage = Usage()
         var latest = 0, device: dev_t?, hazard: String?
         let name = (path as NSString).lastPathComponent
         let projectless = match.project == nil && !match.worktree
         let venv = name.hasSuffix("venv"), output = name == "target" || name == ".build"
         // fts, because this visits every file of every match.
-        guard let start = strdup(path) else { return (nil, "Not all of it could be read.") }
+        guard let start = strdup(path) else { return (nil, unreadable, usage) }
         defer { free(start) }
         var paths: [UnsafeMutablePointer<CChar>?] = [start, nil]
         guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return (nil, "Not all of it could be read.")
+            return (nil, unreadable, usage)
         }
         defer { fts_close(walk) }
+        errno = 0
         while let entry = fts_read(walk) {
-            if entry.pointee.fts_info == FTS_DP { continue }
-            guard let info = entry.pointee.fts_statp else { continue }
+            let kind = Int32(entry.pointee.fts_info)
+            if kind == FTS_DP { continue }
+            guard kind != FTS_DNR, kind != FTS_ERR, kind != FTS_NS, let info = entry.pointee.fts_statp else {
+                hazard = unreadable
+                continue
+            }
+            // Reading a cloud-only folder would download it.
+            if kind == FTS_D && info.pointee.st_flags & UInt32(SF_DATALESS) != 0 {
+                fts_set(walk, entry, FTS_SKIP)
+                hazard = unreadable
+            }
             latest = max(latest, info.pointee.st_mtimespec.tv_sec)
             if info.pointee.st_dev != device ?? info.pointee.st_dev { hazard = "Another volume is mounted inside." }
             device = device ?? info.pointee.st_dev
+            if info.pointee.st_nlink < 2 || kind == FTS_D
+                || seen.insert([UInt64(truncatingIfNeeded: info.pointee.st_dev), info.pointee.st_ino]).inserted {
+                _ = usage.add(Usage(allocated: info.pointee.st_blocks * 512,
+                                    logical: kind == FTS_D ? 0 : info.pointee.st_size))
+            }
             let level = entry.pointee.fts_level
             guard level > 0 else { continue }
             // The name is stored at the end of the full path.
@@ -138,45 +157,67 @@ struct Reclaim {
                 || output && (child == "Cargo.toml" || child == "Package.swift" || child == "src")) {
                 hazard = "Has source inside. Look before removing."
             }
+            // A new environment would not have anything else at its top.
+            if venv && level == 1 && !["bin", "lib", "lib64", "include", "share", "etc", "man", "pyvenv.cfg",
+                                       ".gitignore", "CACHEDIR.TAG", ".lock", ".DS_Store"].contains(child) {
+                hazard = "Holds files a new environment would not have. Look before removing."
+            }
+            // A bare repository has no .git folder to give it away.
+            if child == "HEAD" {
+                let folder = String(cString: entry.pointee.fts_path).dropLast(child.utf8.count)
+                if ["objects", "refs"].allSatisfy({ present(Self.plain(folder + $0), folder: true) }) {
+                    hazard = "Has a Git repository inside. Look before removing."
+                }
+            }
             if projectless && (child == "Cookies" || child == "Login Data" || child == "Local State"
                 || child == "cookies.sqlite" || child == "logins.json") {
                 hazard = "Holds a browser profile, which can include sign-ins. Look before removing."
             }
         }
-        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard)
+        if errno != 0 { hazard = unreadable }
+        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard, usage)
     }
 
-    private func candidate(_ id: Int, _ path: String, _ match: Match) -> Candidate {
+    // Only the age, to tell whether something is a leftover.
+    private func newest(_ path: String) -> Date? {
+        var ignored = Set<[UInt64]>()
+        return inspect(path, Match(category: "", safety: .review, advice: ""), &ignored).modified
+    }
+
+    private func candidate(_ id: Int, _ path: String, _ match: Match, _ seen: inout Set<[UInt64]>) -> Candidate {
         // A name with a newline or a hidden character must not become a command.
         let safe = TerminalText.clean(path) == path
         let folder = tree.items[id].kind == .folder
         let remove = (folder ? "rm -rf -- " : "rm -- ") + TerminalText.quoted(path)
-        let (modified, hazard) = inspect(path, match)
+        let (modified, hazard, usage) = inspect(path, match, &seen)
         let item = tree.items[id]
         let use = activity?.use(of: path, project: match.worktree ? path : match.project)
         var result = Candidate(id: id, path: path, category: match.category, safety: match.safety,
                                command: match.manual || !safe ? nil
                                    : match.command?(TerminalText.quoted(path)) ?? remove,
                                advice: match.advice, modified: modified, inUse: activity.map { _ in use != nil },
-                               sharedBlocks: match.shared)
+                               sharedBlocks: match.shared, usage: usage)
         let unread = folder && (item.unfinished || item.issueCount > 0)
             ? "Not all of it could be read. Look before removing." : nil
-        let blocked = unread ?? (folder ? hazard : nil) ?? use
+        let blocked = unread ?? hazard ?? use
             ?? (activity == nil ? "Could not tell whether it is in use." : nil)
             ?? (modified.map { now.timeIntervalSince($0) < Self.recent } ?? true
                 ? "Changed in the last hour, so it may be in use." : nil)
+        if let command = result.command, TerminalText.clean(command) != command { result.command = nil }
         if let blocked {
             // A row that never had a command keeps saying what it is.
             (result.safety, result.command) = (.review, nil)
             result.advice = match.manual ? match.advice + " " + blocked : blocked
         }
         if match.category == "Simulators", let devices = Simulator.list(run) {
+            // Only the devices kept in this folder.
+            let devices = devices.filter { present(path + "/" + $0.udid, folder: true) }
             result.devices = devices.sorted { ($0.bytes, $1.udid) > ($1.bytes, $0.udid) }
             let gone = devices.filter { !$0.available }
             let effect = gone.isEmpty ? "nothing: no device is unavailable"
                 : "about \(ByteText.short(gone.reduce(0) { $0 + $1.bytes })) (\(gone.count) unavailable)"
-            result.advice = "`xcrun simctl delete unavailable` would free \(effect). "
-                + "`xcrun simctl delete <udid>` removes one device and its data."
+            if use == nil && activity != nil { result.advice = "`xcrun simctl delete unavailable` would free \(effect). "
+                + "`xcrun simctl delete <udid>` removes one device and its data." }
         }
         return result
     }
@@ -210,7 +251,7 @@ struct Reclaim {
               !(path as NSString).lastPathComponent.hasPrefix("com.apple.") else { return nil }
         var info = stat()
         guard lstat(path, &info) == 0, info.st_uid == getuid(),
-              let modified = inspect(path, Match(category: "", safety: .review, advice: "")).modified,
+              let modified = newest(path),
               now.timeIntervalSince(modified) >= Self.stale else { return nil }
         return Match(category: "Old temporary files", safety: .review,
                      advice: "Untouched for over three days. Check that nothing here was meant to be kept.")
