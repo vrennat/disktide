@@ -125,8 +125,13 @@ enum Worktree {
         // Only the branch work is merged into counts, not any that happens to hold it.
         let branches = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
                         "refs/heads/main", "refs/heads/master"]
-        guard let branch = branches.first(where: { git(["rev-parse", "--verify", "-q", $0]) == 0 }) else { return nil }
-        if git(["merge-base", "--is-ancestor", "HEAD", branch]) == 0 { return main }
+        for branch in branches {
+            switch git(["rev-parse", "--verify", "-q", branch]) {
+            case 0: return git(["merge-base", "--is-ancestor", "HEAD", branch]) == 0 ? main : nil
+            case 1: continue          // No such branch.
+            default: return nil       // Git could not say, so neither can this.
+            }
+        }
         return nil
     }
 }

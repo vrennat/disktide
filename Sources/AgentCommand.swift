@@ -158,6 +158,11 @@ enum AgentCommand {
         var totalBytes: Int64
     }
 
+    struct Scanned: Encodable {
+        var path: String
+        var bytes: Int64
+    }
+
     struct Report: Encodable {
         var command: String
         var root: String
@@ -174,7 +179,7 @@ enum AgentCommand {
         var matched: Int?   // Nil when counting would mean checking every file.
         var matchedBytes: Int64?
         var totals: [String: Int64]?   // reclaim: bytes by safety, without shared blocks.
-        var alsoScanned: [String]?
+        var alsoScanned: [Scanned]?   // Outside the root, so not in totalBytes.
         var entries: [Entry]
     }
 
@@ -345,7 +350,7 @@ enum AgentCommand {
         var matched: Int?
         var matchedBytes: Int64?
         var totals: [String: Int64]?
-        var also = [String](), total = tree.items[0].usage[measure], partial = tree.partial
+        var also = [Scanned](), partial = tree.partial
         var errors = tree.stats.errorCounts
         switch options.command {
         case "files":
@@ -387,32 +392,37 @@ enum AgentCommand {
             }
             let activity = Activity.now(context.run)
             var rows = [Entry]()
+            var seen = Set<[UInt64]>(), found = [Candidate]()
             for tree in trees {
-                let found = Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
+                found += Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
                                     home: context.home, elsewhere: context.elsewhere, activity: activity,
-                                    run: context.run, now: context.now).candidates()
-                for item in found {
-                    if let wanted = options.category, item.category.range(of: wanted, options: .caseInsensitive) == nil {
-                        continue
-                    }
-                    if let wanted = options.safety, item.safety != wanted { continue }
-                    var row = Entry(path: item.path, bytes: item.usage[measure],
-                                    kind: kind(tree.items[item.id].kind))
-                    row.category = item.category
-                    row.safety = item.safety
-                    row.command = item.command
-                    row.advice = item.advice
-                    row.lastModified = item.modified.map(stamp.string)
-                    row.inUse = item.inUse
-                    row.sharedBlocks = item.sharedBlocks ? true : nil
-                    row.devices = item.devices
-                    rows.append(row)
+                                    run: context.run, now: context.now).candidates(&seen)
+            }
+            // Checked once everything has been looked through, just before reporting.
+            for var item in found {
+                item.confirm()
+                if item.unread {
+                    partial = true
+                    errors["Unreadable when checked", default: 0] += 1
                 }
+                if let wanted = options.category, item.category.range(of: wanted, options: .caseInsensitive) == nil {
+                    continue
+                }
+                if let wanted = options.safety, item.safety != wanted { continue }
+                var row = Entry(path: item.path, bytes: item.usage[measure], kind: item.folder ? "folder" : "file")
+                row.category = item.category
+                row.safety = item.safety
+                row.command = item.command
+                row.advice = item.advice
+                row.lastModified = item.modified.map(stamp.string)
+                row.inUse = item.inUse
+                row.sharedBlocks = item.sharedBlocks ? true : nil
+                row.devices = item.devices
+                rows.append(row)
             }
             // What was found outside the home folder counts toward the whole.
             for other in trees.dropFirst() {
-                also.append(other.root.path)
-                total += other.items[0].usage[measure]
+                also.append(Scanned(path: other.root.path, bytes: other.items[0].usage[measure]))
                 partial = partial || other.partial
                 errors.merge(other.stats.errorCounts, uniquingKeysWith: +)
             }
@@ -436,9 +446,10 @@ enum AgentCommand {
             volume = Volume(freeBytes: Int64(space.f_bavail) * block, totalBytes: Int64(space.f_blocks) * block)
         }
         return Report(command: options.command, root: base, measure: measure.rawValue.lowercased(),
-                      totalBytes: total, scannedAt: stamp.string(from: date),
+                      totalBytes: tree.items[0].usage[measure], scannedAt: stamp.string(from: date),
                       ageSeconds: max(0, Int(-date.timeIntervalSinceNow)), partial: partial,
-                      warning: tree.partial ? tree.warning : partial ? "Partial scan · some entries had errors." : nil,
+                      warning: timedOut ? "Partial scan · the time limit was reached."
+                          : tree.partial ? tree.warning : partial ? "Partial scan · some entries had errors." : nil,
                       errors: errors,
                       summarizedEntries: tree.stats.grouped, volume: volume, matched: matched,
                       matchedBytes: matchedBytes, totals: totals,

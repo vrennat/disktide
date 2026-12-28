@@ -22,6 +22,15 @@ struct Candidate: Equatable, Sendable {
     var sharedBlocks = false     // Its size is mostly shared with other files.
     var devices: [Simulator]?
     var usage = Usage()          // As it was when looked through, which the command acts on.
+    var mark: FileMark?          // Which folder or file that was.
+    var folder = true
+    var unread = false
+
+    // Looking at everything takes a while. What was swapped meanwhile gets no command.
+    mutating func confirm() {
+        guard command != nil, mark == nil || mark != FileMark(URL(fileURLWithPath: path)) else { return }
+        (safety, command, advice) = (.review, nil, "It changed while being checked. Run again.")
+    }
 }
 
 // Places outside the home folder that fill up.
@@ -69,17 +78,21 @@ struct Reclaim {
     }
 
     // Largest first. A match is not searched for further matches.
-    func candidates() -> [Candidate] {
-        var found = [Candidate](), seen = Set<[UInt64]>()   // Hard links counted so far.
+    // `seen` holds the hard links counted so far, across every scan of one report.
+    func candidates(_ seen: inout Set<[UInt64]>) -> [Candidate] {
+        var found = [Candidate]()
         var pending = [(0, Self.plain(tree.root.path))]
         while let (id, path) = pending.popLast() {
             let item = tree.items[id]
             if item.usage[measure] < minimum { continue }
             if let match = match(item, path), present(path, folder: item.kind == .folder) {
-                let candidate = candidate(id, path, match, &seen)
+                var counted = seen
+                let candidate = candidate(id, path, match, &counted)
                 // A worktree still being worked in is looked through for its build output.
                 if !match.worktree || candidate.command != nil {
-                    found.append(candidate)
+                    seen = counted
+                    // Much of it may have been counted under another row already.
+                    if candidate.usage[measure] >= minimum { found.append(candidate) }
                     continue
                 }
             }
@@ -141,7 +154,7 @@ struct Reclaim {
             if info.pointee.st_nlink < 2 || kind == FTS_D
                 || seen.insert([UInt64(truncatingIfNeeded: info.pointee.st_dev), info.pointee.st_ino]).inserted {
                 _ = usage.add(Usage(allocated: info.pointee.st_blocks * 512,
-                                    logical: kind == FTS_D ? 0 : info.pointee.st_size))
+                                    logical: kind == FTS_F ? info.pointee.st_size : 0))
             }
             let level = entry.pointee.fts_level
             guard level > 0 else { continue }
@@ -189,6 +202,7 @@ struct Reclaim {
         let safe = TerminalText.clean(path) == path
         let folder = tree.items[id].kind == .folder
         let remove = (folder ? "rm -rf -- " : "rm -- ") + TerminalText.quoted(path)
+        let mark = FileMark(URL(fileURLWithPath: path))   // Before looking through it.
         let (modified, hazard, usage) = inspect(path, match, &seen)
         let item = tree.items[id]
         let use = activity?.use(of: path, project: match.worktree ? path : match.project)
@@ -196,7 +210,8 @@ struct Reclaim {
                                command: match.manual || !safe ? nil
                                    : match.command?(TerminalText.quoted(path)) ?? remove,
                                advice: match.advice, modified: modified, inUse: activity.map { _ in use != nil },
-                               sharedBlocks: match.shared, usage: usage)
+                               sharedBlocks: match.shared, usage: usage, mark: mark, folder: folder,
+                               unread: hazard?.hasPrefix("Not all") == true)
         let unread = folder && (item.unfinished || item.issueCount > 0)
             ? "Not all of it could be read. Look before removing." : nil
         let blocked = unread ?? hazard ?? use
@@ -216,8 +231,10 @@ struct Reclaim {
             let gone = devices.filter { !$0.available }
             let effect = gone.isEmpty ? "nothing: no device is unavailable"
                 : "about \(ByteText.short(gone.reduce(0) { $0 + $1.bytes })) (\(gone.count) unavailable)"
-            if use == nil && activity != nil { result.advice = "`xcrun simctl delete unavailable` would free \(effect). "
-                + "`xcrun simctl delete <udid>` removes one device and its data." }
+            // No estimate to act on where it is in use or not all of it was seen.
+            if use == nil && activity != nil && unread == nil && hazard == nil { result.advice = "`xcrun simctl delete unavailable` would free \(effect). "
+                + "`xcrun simctl delete <udid>` removes one device and its data."
+                + (blocked.map { " " + $0 } ?? "") }
         }
         return result
     }

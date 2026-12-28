@@ -730,6 +730,29 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try expect(Tool.run(["sh", "-c", "exec >&-; sleep 5"], 0.2) == nil, "bounded after its output")
             try expect((try row("extra/done")["command"] as? String)?
                 .contains("worktree remove -- ") == true, "merged worktree \(try row("extra/done"))")
+            try manager.createSymbolicLink(atPath: extra.appendingPathComponent("tmp/old/to").path,
+                                           withDestinationPath: "blob")
+            try manager.createDirectory(at: extra.appendingPathComponent("tmp/twin"), withIntermediateDirectories: false)
+            try manager.linkItem(at: extra.appendingPathComponent("tmp/old/blob"),
+                                 to: extra.appendingPathComponent("tmp/twin/blob"))
+            let counted = entries(try json(["reclaim", "extra", "--logical", "--min", "100k"]))
+                .filter { ($0["path"] as! String).contains("/tmp/old") || ($0["path"] as! String).contains("/tmp/twin") }
+            try expect(counted.count == 1 && counted[0]["bytes"] as? Int == 200_000, "once, and no link: \(counted)")
+
+            // Swapped after it was looked through.
+            var candidate = Candidate(id: 0, path: extra.path + "/tmp/twin", category: "", safety: .rebuildable,
+                                      command: "rm", advice: "", mark: FileMark(extra.appendingPathComponent("tmp/twin")))
+            candidate.confirm()
+            try expect(candidate.command != nil, "unchanged")
+            try manager.removeItem(at: extra.appendingPathComponent("tmp/twin"))
+            try manager.createDirectory(at: extra.appendingPathComponent("tmp/twin"), withIntermediateDirectories: false)
+            candidate.confirm()
+            try expect(candidate.command == nil && candidate.safety == .review, "swapped")
+            for (status, merged) in [(1, true), (128, false)] as [(Int32, Bool)] {
+                let answer = Worktree.merged(extra.path + "/done", { arguments, _ in
+                    (arguments.contains("refs/remotes/origin/HEAD") ? status : 0, "") })
+                try expect((answer != nil) == merged, "a failed lookup is not a missing branch: \(status)")
+            }
             try manager.removeItem(at: extra)
             context.home = home.path
             context.elsewhere = Elsewhere()
