@@ -125,7 +125,8 @@ struct Reclaim {
         case ".next" where beside("package.json"):
             return Match(category: "Next.js build output", safety: .rebuildable, advice: "The next build makes it.")
         // Cargo marks its own output; a folder of that name may be anything.
-        case "target" where beside("Cargo.toml") && present(path + "/CACHEDIR.TAG", folder: false):
+        case "target" where beside("Cargo.toml") && ["CACHEDIR.TAG", ".rustc_info.json"].contains(where: {
+            present(path + "/" + $0, folder: false) }):
             return Match(category: "Cargo build output", safety: .rebuildable,
                          advice: "The next build compiles from scratch.")
         case ".build" where beside("Package.swift"):
