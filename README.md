@@ -51,7 +51,7 @@ disktide show ~/Downloads/old.iso       # open it in DiskTide in a new Rex tab
 disktide help
 ```
 
-These commands never remove or change anything. `reclaim` marks each candidate `rebuildable`, `redownloadable` or `review`, and gives a shell-quoted command where one is known to fit. Run it only after checking that you no longer need what it removes. A scan under ten minutes old is reused, including for folders inside it; `--fresh` scans again. `--timeout` bounds a scan (exit status 3, with partial totals). A folder named like a command needs a path, such as `disktide ./scan`.
+These commands never remove or change anything. `reclaim` marks each candidate `rebuildable`, `redownloadable` or `review`, and gives a shell-quoted command that removes exactly what was measured. It gives none where the contents could not all be read, hold a source checkout or another volume, or need a person. Run one only after checking that you no longer need what it removes. `reclaim` always scans. `scan` and `files` reuse a scan under ten minutes old, including for folders inside it; `--fresh` scans again. `--timeout` bounds a scan (exit status 3, with partial totals). A folder named like a command needs a path, such as `disktide ./scan`.
 
 To tell an agent about it, one line is enough: "Use `disktide help` to find what is taking disk space; ask me before removing anything."
 

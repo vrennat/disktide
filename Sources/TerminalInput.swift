@@ -18,8 +18,9 @@ enum Key: Equatable {
 // slowly it arrives: time alone cannot tell a late reply from a lost one. A
 // stalled one is settled by asking the terminal another question. Answers come
 // in order, so when that one arrives, the earlier reply is complete or gone.
-// The question is where the cursor is, after moving it to a column that numbers
-// the question, so each answer says which one it is.
+// The question is where the cursor is, after moving it to a place that numbers
+// the question, so each answer says which one it is. A lone ESC held while an
+// answer is owed is dropped, not acted on, if another sequence follows it.
 struct KeyParser {
     private enum State {
         case ground, escape
@@ -39,20 +40,23 @@ struct KeyParser {
     // answer and is not yet taken for the key.
     private(set) var owed = false
     private var queries = 0
-    private var column: Int { queries % 8 + 2 }
+    private var unanswered = 0   // Stalls in a row, which space out the asking.
+    // 32 places that any terminal has.
+    private var place: String { "\(queries / 8 % 4 + 1);\(queries % 8 + 2)" }
     var held: Int { body.count }
     var waiting: Bool { ![.ground, .orphan, .orphanUnderscore].contains(state) }
     // True once for each stall: the caller then asks about the device.
     mutating func takeProbe() -> String? {
         guard stuck else { return nil }
         stuck = false
+        unanswered = min(unanswered + 1, 5)
         return ask()
     }
     // The query to send next.
     mutating func ask() -> String {
         queries += 1
         owed = true
-        return "\u{1B}[1;\(column)H\u{1B}[6n"
+        return "\u{1B}[\(place)H\u{1B}[6n"
     }
 
     mutating func feed(_ bytes: [UInt8]) -> [Key] {
@@ -83,7 +87,7 @@ struct KeyParser {
             } else if byte == UInt8(ascii: "[") || byte == UInt8(ascii: "O") {
                 begin(.sequence)
             } else {
-                result.append(.escape)
+                if !(owed && byte == 27) { result.append(.escape) }
                 state = .ground
                 take(byte, into: &result)
             }
@@ -123,7 +127,10 @@ struct KeyParser {
             } else if (0x40...0x7E).contains(byte) {
                 keep(byte)
                 // Earlier answers are older questions, and settle nothing.
-                if owed && String(decoding: body, as: UTF8.self) == "1;\(column)R" { owed = false }
+                if owed && String(decoding: body, as: UTF8.self) == "\(place)R" {
+                    owed = false
+                    unanswered = 0
+                }
                 if !overflowed, let key = Self.key(String(decoding: body, as: UTF8.self)) { result.append(key) }
                 begin(.ground)
             } else {
@@ -149,7 +156,7 @@ struct KeyParser {
         }
         guard waiting else { return [] }
         stalls += 1
-        if stalls >= Self.patience {
+        if stalls >= Self.patience << unanswered {
             stalls = 0
             stuck = true
         }

@@ -22,6 +22,18 @@ struct PreviewContent: Sendable {
     var pages = 1
 }
 
+// Which file a path led to, to tell whether it still does.
+struct FileMark: Equatable {
+    let url: URL
+    private let device: dev_t, inode: ino_t, size: off_t, changed: Int
+    init?(_ url: URL) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        (self.url, device, inode, size, changed) =
+            (url, info.st_dev, info.st_ino, info.st_size, info.st_ctimespec.tv_sec &* 1_000_000_000 &+ info.st_ctimespec.tv_nsec)
+    }
+}
+
 // An open regular file, reached without following a link anywhere on the way.
 // Decoders read from this descriptor, so a path swapped later changes nothing.
 private final class OpenFile {

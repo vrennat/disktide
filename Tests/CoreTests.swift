@@ -570,6 +570,13 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try write("code/loose/node_modules/a.js", 200_000)     // No project beside it.
             try write("code/it's rust/Cargo.toml", 2)
             try write("code/it's rust/target/debug/bin", 400_000)
+            try write("code/it's rust/target/CACHEDIR.TAG", 2)
+            try write("code/other/Cargo.toml", 2)
+            try write("code/other/target/src/main.rs", 200_000)      // Not Cargo's: no mark.
+            try write("code/py/pyproject.toml", 2)
+            try write("code/py/.venv/pyvenv.cfg", 2)
+            try write("code/py/.venv/src/local/.git/x", 200_000)     // An editable checkout.
+            try write("Library/Caches/JetBrains/IDE/LocalHistory/h", 200_000)
             try write(".vscode/x/package.json", 2)
             try write(".vscode/x/node_modules/a.js", 200_000)      // An installed extension.
             try write("Library/Caches/some.app/blob", 250_000)
@@ -600,13 +607,46 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             let before = try manager.subpathsOfDirectory(atPath: home.path).sorted()
 
             let reclaim = try json(["reclaim", "--min", "100k"])
-            try expect(Set(paths(reclaim)) == ["code/web/node_modules", "code/it's rust/target",
-                                                "Library/Caches/some.app", "Downloads/Tool.dmg"],
-                       "candidates: \(paths(reclaim))")
-            let commands = entries(reclaim).compactMap { $0["command"] as? String }
-            try expect(commands.contains("cargo clean --manifest-path '\(home.path)/code/it'\\''s rust/Cargo.toml'"),
-                       "quoted: \(commands)")
-            try expect(commands.count == 3, "an installer gets no command")
+            try expect(Set(paths(reclaim)) == ["code/web/node_modules", "code/it's rust/target", "code/py/.venv",
+                                                "Library/Caches/some.app", "Library/Caches/JetBrains",
+                                                "Downloads/Tool.dmg"], "candidates: \(paths(reclaim))")
+            func entry(_ path: String) -> [String: Any] { entries(reclaim)[paths(reclaim).firstIndex(of: path)!] }
+            try expect(entry("code/it's rust/target")["command"] as? String
+                       == "rm -rf -- '\(home.path)/code/it'\\''s rust/target'", "removes what was measured")
+            for path in ["code/py/.venv", "Library/Caches/JetBrains", "Downloads/Tool.dmg"] {
+                try expect(entry(path)["command"] == nil && entry(path)["safety"] as? String == "review",
+                           "left to a person: \(path)")
+            }
+            try expect(entry("Library/Caches/some.app")["safety"] as? String == "review", "app caches too")
+
+            // A project swapped for a link after the scan gets no command.
+            let web = home.appendingPathComponent("code/web"), moved = home.appendingPathComponent("code/moved")
+            _ = try json(["scan", "code"])
+            try manager.moveItem(at: web, to: moved)
+            try manager.createSymbolicLink(at: web, withDestinationURL: moved)
+            try expect(try !paths(json(["reclaim", "code", "--min", "100k"])).contains("code/web/node_modules"),
+                       "scanned again")
+            try manager.removeItem(at: web)
+            try manager.moveItem(at: moved, to: web)
+
+            // Unread contents get no command.
+            let shut = web.appendingPathComponent("node_modules/a")
+            chmod(shut.path, 0)
+            let unread = try json(["reclaim", "code/web", "--min", "0"])
+            chmod(shut.path, 0o755)
+            try expect(entries(unread).allSatisfy { $0["command"] == nil }, "partial: \(entries(unread))")
+
+            // A link counted outside a saved part means that part is scanned again.
+            try write("pair/a/movie", 120_000)
+            try manager.createDirectory(at: home.appendingPathComponent("pair/b"), withIntermediateDirectories: true)
+            try manager.linkItem(at: home.appendingPathComponent("pair/a/movie"),
+                                 to: home.appendingPathComponent("pair/b/other"))
+            _ = try json(["scan", "pair"])
+            for side in ["a", "b"] {
+                let part = try json(["files", "pair/\(side)", "--logical"])
+                try expect(part["totalBytes"] as? Int == 120_000, "\(side): \(part)")
+            }
+            try manager.removeItem(at: home.appendingPathComponent("pair"))
 
             let scan = try json(["scan", "--depth", "2", "--limit", "2"])
             try expect(entries(scan).count == 2 && entries(scan)[0]["children"] != nil, "two levels")
@@ -625,9 +665,17 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             output = []
             try expect(AgentCommand.run(["reclaim", "--min", "100k"], context) == 0, "text")
             try expect(output.joined().contains("Nothing was removed."), "says so")
+            try expect(!output.joined().split(separator: "\n").contains { $0.contains("$ ") && $0.contains("#") },
+                       "nothing follows a command")
             output = []
             try expect(AgentCommand.run(["show", "notes/old.mov"], context) == 0, "show outside Rex")
             try expect(output.joined().contains("--select old.mov"), output.joined())
+            try write("odd\nname", 10)
+            output = []
+            try expect(AgentCommand.run(["show", "odd\nname"], context) == 1 && output.isEmpty, "no raw controls")
+            try expect(AgentCommand.run(["show", "odd\nname", "--json"], context) == 0, "as JSON")
+            _ = try JSONSerialization.jsonObject(with: Data(output.joined().utf8))
+            try manager.removeItem(at: home.appendingPathComponent("odd\nname"))
             try expect(AgentCommand.run(["scan", "--bogus"], context) == 2, "usage")
             try expect(AgentCommand.run(["scan", "nowhere"], context) == 1, "no folder")
             try expect(AgentCommand.run(["files", "--min", "lots"], context) == 2, "bad size")
@@ -850,7 +898,7 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                    "bounded sequence")
         try expect(endless.feed(Array("~q".utf8)) == [.char("q")], "an overlong sequence is dropped")
         // A pause after any byte of the reply, while the answer is awaited.
-        func report(_ number: Int) -> [UInt8] { Array("\u{1B}[1;\(number + 2)R".utf8) }
+        func report(_ number: Int) -> [UInt8] { Array("\u{1B}[\(number / 8 % 4 + 1);\(number % 8 + 2)R".utf8) }
         let answer = Array("\u{1B}_Gi=31;OK\u{1B}\\".utf8) + report(1)
         for split in 1..<answer.count {
             var waiting = KeyParser()
@@ -878,7 +926,20 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         _ = pressed.ask()
         _ = pressed.feed([27])
         for _ in 0..<KeyParser.patience { _ = pressed.flush() }
-        try expect(pressed.takeProbe() != nil && pressed.feed(report(2)) == [.escape], "Escape while awaiting")
+        // Held while an answer is owed, then dropped: it may be a reply cut off.
+        try expect(pressed.takeProbe() != nil && pressed.feed(report(2)).isEmpty && !pressed.owed, "not acted on")
+        try expect(pressed.feed([27]) + pressed.flush() == [.escape], "and the next press works")
+        // Unanswered questions are asked ever more slowly, and never share a place soon.
+        var quiet = KeyParser()
+        var places = [quiet.ask()]
+        _ = quiet.feed(Array("\u{1B}[".utf8))
+        var waits = 0
+        while places.count < 12 {
+            _ = quiet.flush()
+            waits += 1
+            if let query = quiet.takeProbe() { places.append(query) }
+        }
+        try expect(Set(places).count == 12 && waits > 11 * KeyParser.patience * 8, "spaced out: \(waits)")
         // The first answer arrives after a second question: that one is still owed.
         for split in 1..<report(2).count {
             var both = KeyParser()

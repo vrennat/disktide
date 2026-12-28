@@ -150,7 +150,7 @@ enum Terminal {
         var titled = root.path
         var graphics = false
         var zoomed = false
-        var confirming: URL?   // Asked to open once, waiting for the second press.
+        var confirming: FileMark?   // Asked to open once, waiting for the second press.
         var kept = PreviewTabs()   // Open tabs, while a rescan runs.
         var loading: PreviewProcess?
         var shown: (request: PreviewRequest, result: PreviewResult)?
@@ -206,9 +206,13 @@ enum Terminal {
                                                  pixels: max(size.0 * cell.width, size.1 * cell.height) * 2,
                                                  peek: state?.preview.current == nil)
                 if wanted?.request != request { wanted = (request, .now); dirty = true }
+                // A load for something else is of no more use.
+                if let running = loading, running.request != request {
+                    running.cancel()
+                    loading = nil
+                }
                 if shown?.request != request, loading?.request != request,
                    let wanted, ContinuousClock.now - wanted.since > .milliseconds(80) {
-                    loading?.cancel()
                     loading = Bundle.main.executableURL.map { PreviewProcess(request, executable: $0) }
                 }
                 if let running = loading, let result = running.finished {
@@ -440,11 +444,12 @@ enum Terminal {
                 case .char("o"), .char("f"):
                     NSWorkspace.shared.activateFileViewerSelecting([target])
                     status = "Shown in Finder"
-                case .char("O") where open && asked != target && FilePreview.needsConfirmation(target):
-                    confirming = target
+                case .char("O") where open && (asked == nil || asked != FileMark(target))
+                    && FilePreview.needsConfirmation(target):
+                    confirming = FileMark(target)
                     status = "This format can hold macros. Press O again to open it."
                 case .char("O") where open:
-                    status = openFile(target, confirmed: asked == target) { notice.set($0) }
+                    status = openFile(target, confirmed: asked != nil && asked == FileMark(target)) { notice.set($0) }
                 // A newline in a pasted name could run what follows it.
                 case .char("c") where target.path.unicodeScalars.contains(where: {
                     [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }):

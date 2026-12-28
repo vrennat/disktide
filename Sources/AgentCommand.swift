@@ -93,7 +93,7 @@ enum AgentCommand {
       --name PATTERN     files: shell pattern for the name, such as '*.mov'
       --logical          file lengths instead of space allocated
       --fresh            scan again instead of using a saved scan
-      --max-age MINUTES  trust a saved scan this long (default 10)
+      --max-age MINUTES  trust a saved scan this long (default 10; reclaim always scans)
       --timeout SECONDS  stop scanning and report what was measured (default 600)
 
     Exit status: 0 done, 1 failed, 2 wrong usage, 3 the time limit cut the scan short.
@@ -149,7 +149,7 @@ enum AgentCommand {
         var summarizedEntries: Int
         var volume: Volume?
         var note = "Sizes are not a promise of space freed: clones and snapshots share blocks."
-        var matched: Int
+        var matched: Int?   // Nil when counting would mean checking every file.
         var matchedBytes: Int64?
         var entries: [Entry]
     }
@@ -172,7 +172,10 @@ enum AgentCommand {
             context.error("disktide: not a folder: \(TerminalText.clean(given))")
             return 1
         }
-        let (tree, date, timedOut) = measured(root, options, context)
+        guard let (tree, date, timedOut) = measured(root, options, context) else {
+            context.error("disktide: the scan did not stop at the time limit")
+            return 3
+        }
         if let problem = tree.items[0].problem, tree.items[0].children.isEmpty {
             context.error("disktide: \(TerminalText.clean(root.path)): \(problem)")
             return 1
@@ -199,8 +202,10 @@ enum AgentCommand {
     }
 
     // A recent saved scan of the folder or of one above it, else a new scan.
-    private static func measured(_ root: URL, _ options: AgentOptions, _ context: Context) -> (DiskTree, Date, Bool) {
-        if !options.fresh {
+    private static func measured(_ root: URL, _ options: AgentOptions,
+                                 _ context: Context) -> (DiskTree, Date, Bool)? {
+        // What to remove is only ever decided from a scan made now.
+        if !options.fresh && options.command != "reclaim" {
             var above = root
             while true {
                 if let saved = SavedScan.load(above, in: context.cache),
@@ -227,7 +232,7 @@ enum AgentCommand {
         if done.wait(timeout: .now() + options.timeout) == .timedOut {
             timedOut = true
             task.cancel()
-            done.wait()
+            if done.wait(timeout: .now() + 5) == .timedOut { return nil }
         }
         report(.clear)
         let tree = box.tree!
@@ -241,15 +246,17 @@ enum AgentCommand {
         let prefix = tree.root.path == "/" ? "/" : tree.root.path + "/"
         guard root.path.hasPrefix(prefix) else { return nil }
         var id = 0
+        // Summarized rows can hide links counted elsewhere.
         for name in root.path.dropFirst(prefix.count).split(separator: "/") {
             guard let next = tree.items[id].children.first(where: {
                 tree.items[$0].kind == .folder && tree.items[$0].name == name }) else { return nil }
             id = next
         }
+        // The reasons for errors are kept only for the whole scan.
+        guard tree.items[id].issueCount == 0 else { return nil }
         var items = ItemStore()
         var stats = ProgressInfo()
         stats.usage = tree.items[id].usage
-        stats.issues = tree.items[id].issueCount
         // Copied in order, so parents still come before their children.
         var from = [id], moved = [id: 0], next = 0
         while next < from.count {
@@ -264,8 +271,16 @@ enum AgentCommand {
             let item = tree.items[old]
             var kind = item.kind
             // The name that got the bytes may be outside this part.
-            if case .duplicate(let other) = kind { kind = moved[other].map { .duplicate($0) } ?? .special }
-            if case .revisited(let other) = kind { kind = moved[other].map { .revisited($0) } ?? .special }
+            // Bytes counted outside this part would be missing from it.
+            if case .duplicate(let other) = kind {
+                guard let here = moved[other] else { return nil }
+                kind = .duplicate(here)
+            }
+            if case .revisited(let other) = kind {
+                guard let here = moved[other] else { return nil }
+                kind = .revisited(here)
+            }
+            if item.grouped > 0 && tree.stats.hardLinks > 0 { return nil }
             var copy = Item(name: item.name, parent: old == id ? nil : item.parent.flatMap { moved[$0] }, kind: kind)
             copy.usage = item.usage
             copy.children = item.children.compactMap { moved[$0] }
@@ -301,7 +316,7 @@ enum AgentCommand {
         }
 
         var entries = [Entry]()
-        var matched = 0
+        var matched: Int?
         var matchedBytes: Int64?
         switch options.command {
         case "files":
@@ -324,7 +339,7 @@ enum AgentCommand {
                 found.modified = stamp.string(from: modified)
                 entries.append(found)
             }
-            matched = files.count
+            if cutoff == nil { matched = files.count }
         case "reclaim":
             let found = Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
                                 home: context.home).candidates()
@@ -340,7 +355,8 @@ enum AgentCommand {
             }
         default:
             entries = list(0, depth: options.depth)
-            matched = tree.items[0].children.count
+            matched = tree.items[0].children.filter {
+                tree.items[$0].usage[measure] >= max(1, options.minimum ?? 1) }.count
         }
 
         var volume: Volume?
@@ -381,15 +397,16 @@ enum AgentCommand {
                 if let safety = entry.safety { line += "  [\(safety.rawValue): \(entry.category ?? "")]" }
                 lines.append(line)
                 if entry.safety != nil {
-                    let how = entry.command.map { "$ " + $0 } ?? "no command"
-                    lines.append("           \(how)  # \(entry.advice ?? "")")
+                    // Never on one line: zsh does not treat # as a comment when typed.
+                    lines.append("           \(entry.advice ?? "")")
+                    lines.append("           " + (entry.command.map { "$ " + $0 } ?? "no command"))
                 }
                 add(entry.children ?? [], indent: indent + "  ")
             }
         }
         add(report.entries, indent: "")
         if let bytes = report.matchedBytes {
-            lines.append("\(report.matched) candidates, \(ByteText.short(bytes)) in all. Nothing was removed.")
+            lines.append("\(report.matched ?? 0) candidates, \(ByteText.short(bytes)) in all. Nothing was removed.")
         } else if report.entries.isEmpty {
             lines.append("Nothing to list.")
         }
@@ -409,23 +426,39 @@ enum AgentCommand {
               let executable = context.executable else { return 1 }
         var arguments = ["--tui", root.path]
         if !isFolder { arguments += ["--select", url.lastPathComponent] }
-        let command = ([executable.path] + arguments).map(TerminalText.quoted).joined(separator: " ")
         guard context.environment["REX_BLOCK"] != nil else {
-            context.out("Not in Rex. Run this in a terminal:\n\(command)")
+            let full = [executable.path] + arguments
+            if options.json {
+                let data = try? JSONSerialization.data(withJSONObject: ["opened": false, "arguments": full],
+                                                       options: [.sortedKeys, .withoutEscapingSlashes])
+                context.out(String(decoding: data ?? Data(), as: UTF8.self))
+                return 0
+            }
+            guard full.allSatisfy({ TerminalText.clean($0) == $0 }) else {
+                context.error("disktide: the name has control characters; use --json")
+                return 1
+            }
+            context.out("Not in Rex. Run this in a terminal:\n" + full.map(TerminalText.quoted).joined(separator: " "))
             return 0
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["rex", "run", "--json", "--focus=false", "--label", "DiskTide", "--", executable.path]
             + arguments
-        let output = Pipe()
+        process.environment = context.environment
+        let output = Pipe(), done = DispatchSemaphore(value: 0)
         process.standardOutput = output
+        process.terminationHandler = { _ in done.signal() }
         do { try process.run() } catch {
             context.error("disktide: could not run rex")
             return 1
         }
+        if done.wait(timeout: .now() + min(options.timeout, 30)) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            context.error("disktide: rex did not answer in time")
+            return 3
+        }
         let reply = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             context.error("disktide: rex could not open a tab")
             return 1
