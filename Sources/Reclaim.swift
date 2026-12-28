@@ -17,6 +17,29 @@ struct Candidate: Equatable, Sendable {
     var safety: Safety
     var command: String?
     var advice: String
+    var modified: Date?          // The newest change anywhere inside.
+    var inUse: Bool?             // Nil if that could not be checked.
+    var sharedBlocks = false     // Its size is mostly shared with other files.
+    var devices: [Simulator]?
+}
+
+// Places outside the home folder that fill up.
+struct Elsewhere: Sendable {
+    var temporary = [String]()   // Folders whose old entries are leftovers.
+    var clones: String?          // Where macOS keeps copies of running apps.
+
+    static var system: Elsewhere {
+        func resolved(_ path: String) -> String? {
+            guard let real = realpath(path, nil) else { return nil }
+            defer { free(real) }
+            return Reclaim.plain(String(cString: real))
+        }
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        let own = length > 0 ? resolved(String(decoding: buffer.prefix(length - 1).map(UInt8.init), as: UTF8.self)) : nil
+        return Elsewhere(temporary: [own, resolved("/private/tmp")].compactMap { $0 },
+                         clones: own.flatMap { resolved(($0 as NSString).deletingLastPathComponent + "/X") })
+    }
 }
 
 struct Reclaim {
@@ -24,6 +47,13 @@ struct Reclaim {
     let measure: Measure
     let minimum: Int64
     let home: String
+    var elsewhere = Elsewhere()
+    var activity: Activity?
+    var run: Runner = Tool.run
+    var now = Date()
+
+    static let recent = 3600.0        // Changed this lately, it may still be in use.
+    static let stale = 3 * 86400.0    // Untouched this long, a temporary file is left over.
 
     private struct Match {
         let category: String
@@ -32,6 +62,9 @@ struct Reclaim {
         var command: (@Sendable (String) -> String)? = nil
         var manual = false           // No command: a person decides.
         let advice: String
+        var project: String? = nil   // The folder a build of it runs in.
+        var worktree = false
+        var shared = false
     }
 
     // Largest first. A match is not searched for further matches.
@@ -42,8 +75,12 @@ struct Reclaim {
             let item = tree.items[id]
             if item.usage[measure] < minimum { continue }
             if let match = match(item, path), present(path, folder: item.kind == .folder) {
-                found.append(candidate(id, path, match))
-                continue
+                let candidate = candidate(id, path, match)
+                // A worktree still being worked in is looked through for its build output.
+                if !match.worktree || candidate.command != nil {
+                    found.append(candidate)
+                    continue
+                }
             }
             for child in item.children where tree.items[child].kind == .folder || tree.items[child].kind == .file {
                 pending.append((child, path == "/" ? "/" + tree.items[child].name : path + "/" + tree.items[child].name))
@@ -66,26 +103,47 @@ struct Reclaim {
         return Self.plain(String(cString: resolved)) == path
     }
 
-    // Why the contents of a match need a person, if they do.
-    private func hazard(_ id: Int) -> String? {
-        let top = tree.items[id]
-        if top.unfinished || top.issueCount > 0 { return "Not all of it could be read. Look before removing." }
-        var pending = [(id, 0, false)]
-        while let (at, depth, fetched) = pending.popLast() {
-            for child in tree.items[at].children {
-                let item = tree.items[child]
-                if item.kind == .mount { return "Another volume is mounted inside." }
-                if item.kind == .group { return "Too large to look through. Scan it by itself." }
-                // SwiftPM keeps its own clones; any other checkout may hold work.
-                if item.name == ".git" && !fetched || top.name != "node_modules" && depth == 0 && item.name == "src"
-                    && top.name.hasSuffix("venv") {
-                    return "Has a source checkout inside. Look before removing."
-                }
-                let clones = top.name == ".build" && depth == 0 && ["checkouts", "repositories"].contains(item.name)
-                pending.append((child, depth + 1, fetched || clones))
+    // What is there now, read after the scan: the newest change, and why the
+    // contents need a person, if they do.
+    private func inspect(_ path: String, _ match: Match) -> (modified: Date?, hazard: String?) {
+        var latest = 0, device: dev_t?, hazard: String?
+        let name = (path as NSString).lastPathComponent
+        let projectless = match.project == nil && !match.worktree
+        let venv = name.hasSuffix("venv"), output = name == "target" || name == ".build"
+        // fts, because this visits every file of every match.
+        guard let start = strdup(path) else { return (nil, "Not all of it could be read.") }
+        defer { free(start) }
+        var paths: [UnsafeMutablePointer<CChar>?] = [start, nil]
+        guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
+            return (nil, "Not all of it could be read.")
+        }
+        defer { fts_close(walk) }
+        while let entry = fts_read(walk) {
+            if entry.pointee.fts_info == FTS_DP { continue }
+            guard let info = entry.pointee.fts_statp else { continue }
+            latest = max(latest, info.pointee.st_mtimespec.tv_sec)
+            if info.pointee.st_dev != device ?? info.pointee.st_dev { hazard = "Another volume is mounted inside." }
+            device = device ?? info.pointee.st_dev
+            let level = entry.pointee.fts_level
+            guard level > 0 else { continue }
+            // The name is stored at the end of the full path.
+            let child = String(cString: entry.pointee.fts_path
+                + Int(entry.pointee.fts_pathlen) - Int(entry.pointee.fts_namelen))
+            // A linked worktree's own .git is the file that links it.
+            if child == ".git" && !(match.worktree && level == 1) {
+                hazard = "Has a source checkout inside. Look before removing."
+            }
+            // Nothing a build writes puts these at the top of its output.
+            if level == 1 && (venv && child == "src"
+                || output && (child == "Cargo.toml" || child == "Package.swift" || child == "src")) {
+                hazard = "Has source inside. Look before removing."
+            }
+            if projectless && (child == "Cookies" || child == "Login Data" || child == "Local State"
+                || child == "cookies.sqlite" || child == "logins.json") {
+                hazard = "Holds a browser profile, which can include sign-ins. Look before removing."
             }
         }
-        return nil
+        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard)
     }
 
     private func candidate(_ id: Int, _ path: String, _ match: Match) -> Candidate {
@@ -93,21 +151,69 @@ struct Reclaim {
         let safe = TerminalText.clean(path) == path
         let folder = tree.items[id].kind == .folder
         let remove = (folder ? "rm -rf -- " : "rm -- ") + TerminalText.quoted(path)
-        if folder, let reason = hazard(id) {
-            return Candidate(id: id, path: path, category: match.category, safety: .review, command: nil,
-                             advice: reason)
+        let (modified, hazard) = inspect(path, match)
+        let item = tree.items[id]
+        let use = activity?.use(of: path, project: match.worktree ? path : match.project)
+        var result = Candidate(id: id, path: path, category: match.category, safety: match.safety,
+                               command: match.manual || !safe ? nil
+                                   : match.command?(TerminalText.quoted(path)) ?? remove,
+                               advice: match.advice, modified: modified, inUse: activity.map { _ in use != nil },
+                               sharedBlocks: match.shared)
+        let unread = folder && (item.unfinished || item.issueCount > 0)
+            ? "Not all of it could be read. Look before removing." : nil
+        let blocked = unread ?? (folder ? hazard : nil) ?? use
+            ?? (activity == nil ? "Could not tell whether it is in use." : nil)
+            ?? (modified.map { now.timeIntervalSince($0) < Self.recent } ?? true
+                ? "Changed in the last hour, so it may be in use." : nil)
+        if let blocked {
+            // A row that never had a command keeps saying what it is.
+            (result.safety, result.command) = (.review, nil)
+            result.advice = match.manual ? match.advice + " " + blocked : blocked
         }
-        return Candidate(id: id, path: path, category: match.category, safety: match.safety,
-                         command: match.manual || !safe ? nil : match.command?(TerminalText.quoted(path)) ?? remove,
-                         advice: match.advice)
+        if match.category == "Simulators", let devices = Simulator.list(run) {
+            result.devices = devices.sorted { ($0.bytes, $1.udid) > ($1.bytes, $0.udid) }
+            let gone = devices.filter { !$0.available }
+            let effect = gone.isEmpty ? "nothing: no device is unavailable"
+                : "about \(ByteText.short(gone.reduce(0) { $0 + $1.bytes })) (\(gone.count) unavailable)"
+            result.advice = "`xcrun simctl delete unavailable` would free \(effect). "
+                + "`xcrun simctl delete <udid>` removes one device and its data."
+        }
+        return result
     }
 
     private func match(_ item: Item, _ path: String) -> Match? {
         let inHome = path.hasPrefix(home + "/") ? String(path.dropFirst(home.count + 1)) : nil
-        if item.kind == .file { return inHome.flatMap { installer(item.name, $0) } }
+        if item.kind == .file { return inHome.flatMap { installer(item.name, $0) } ?? leftover(path) }
         guard item.kind == .folder else { return nil }
         if let inHome, let known = known(inHome) { return known }
-        return project(item.name, path, inHome)
+        if let clones = elsewhere.clones, path.hasPrefix(clones + "/"), item.name.hasSuffix(".code_sign_clone") {
+            return Match(category: "App code-signing clones", safety: .review, manual: true,
+                         advice: "APFS clones of the app, so removing them frees far less than shown. "
+                             + "Quitting the app or restarting clears them.", shared: true)
+        }
+        if let worktree = worktree(item, path) { return worktree }
+        return project(item.name, path, inHome) ?? leftover(path)
+    }
+
+    private func worktree(_ item: Item, _ path: String) -> Match? {
+        guard item.children.contains(where: { tree.items[$0].name == ".git" && tree.items[$0].kind == .file }),
+              let main = Worktree.merged(path, run) else { return nil }
+        return Match(category: "Merged Git worktree", safety: .review,
+                     command: { "git -C \(TerminalText.quoted(main)) worktree remove -- \($0)" },
+                     advice: "Its commit is on the main branch. Git refuses if there are uncommitted changes; "
+                         + "ignored files such as .env go with it.", worktree: true)
+    }
+
+    // An entry of a temporary folder that nobody has touched for days.
+    private func leftover(_ path: String) -> Match? {
+        guard elsewhere.temporary.contains((path as NSString).deletingLastPathComponent),
+              !(path as NSString).lastPathComponent.hasPrefix("com.apple.") else { return nil }
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_uid == getuid(),
+              let modified = inspect(path, Match(category: "", safety: .review, advice: "")).modified,
+              now.timeIntervalSince(modified) >= Self.stale else { return nil }
+        return Match(category: "Old temporary files", safety: .review,
+                     advice: "Untouched for over three days. Check that nothing here was meant to be kept.")
     }
 
     // Build output, recognized by the project file beside it. Never inside an
@@ -121,24 +227,24 @@ struct Reclaim {
         switch name {
         case "node_modules" where beside("package.json"):
             return Match(category: "JavaScript dependencies", safety: .rebuildable,
-                         advice: "Install again with the project's package manager.")
+                         advice: "Install again with the project's package manager.", project: parent)
         case ".next" where beside("package.json"):
-            return Match(category: "Next.js build output", safety: .rebuildable, advice: "The next build makes it.")
+            return Match(category: "Next.js build output", safety: .rebuildable, advice: "The next build makes it.", project: parent)
         // Cargo marks its own output; a folder of that name may be anything.
         case "target" where beside("Cargo.toml") && ["CACHEDIR.TAG", ".rustc_info.json"].contains(where: {
             present(path + "/" + $0, folder: false) }):
             return Match(category: "Cargo build output", safety: .rebuildable,
-                         advice: "The next build compiles from scratch.")
+                         advice: "The next build compiles from scratch.", project: parent)
         case ".build" where beside("Package.swift"):
             return Match(category: "Swift build output", safety: .rebuildable,
-                         advice: "The next build compiles from scratch.")
+                         advice: "The next build compiles from scratch.", project: parent)
         case ".venv", "venv":
             guard present(path + "/pyvenv.cfg", folder: false) else { return nil }
             let listed = beside("pyproject.toml") || beside("requirements.txt")
             return Match(category: "Python environment", safety: listed ? .rebuildable : .review,
                          manual: !listed,
                          advice: listed ? "Create it again from the project file."
-                             : "No list of its packages is beside it.")
+                             : "No list of its packages is beside it.", project: parent)
         default: return nil
         }
     }
@@ -160,6 +266,9 @@ struct Reclaim {
         case "Library/Developer/CoreSimulator/Caches": return cache("Simulator caches")
         case "Library/Developer/CoreSimulator/Devices":
             return review("Simulators", "`xcrun simctl delete unavailable` removes only ones this Xcode cannot run.")
+        case ".colima/_lima":
+            return review("Colima virtual machines", "Images and volumes live inside. `docker system df` shows what "
+                          + "can be pruned; the disk here shrinks only after a trim.")
         case "Library/Developer/Xcode/Archives":
             return review("Xcode archives", "Needed to read crash reports from shipped builds.")
         case "Library/Application Support/MobileSync/Backup":

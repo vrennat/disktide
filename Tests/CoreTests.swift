@@ -577,6 +577,11 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             try write("code/py/.venv/pyvenv.cfg", 2)
             try write("code/py/.venv/src/local/.git/x", 200_000)     // An editable checkout.
             try write("Library/Caches/JetBrains/IDE/LocalHistory/h", 200_000)
+            try write("code/swift/Package.swift", 2)
+            try write("code/swift/.build/checkouts/x/.git/HEAD", 200_000)   // May hold local edits.
+            try write("code/odd/Cargo.toml", 2)
+            try write("code/odd/target/.rustc_info.json", 2)
+            try write("code/odd/target/src/main.rs", 200_000)
             try write(".vscode/x/package.json", 2)
             try write(".vscode/x/node_modules/a.js", 200_000)      // An installed extension.
             try write("Library/Caches/some.app/blob", 250_000)
@@ -592,12 +597,27 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             context.cache = cache
             context.directory = home.path
             context.environment = [:]
+            context.elsewhere = Elsewhere()
+            context.now = Date().addingTimeInterval(2 * 86400)
+            // No processes use anything until a test says so; git is real.
+            let using = root.appendingPathComponent("using")
+            func quiet(_ lsof: String) -> Runner {
+                { arguments, seconds in
+                    switch arguments[0] {
+                    case "lsof": (0, (try? String(contentsOf: using, encoding: .utf8)) ?? lsof)
+                    case "ps": (0, "1 /sbin/launchd\n")
+                    case "xcrun": (0, #"{"devices":{"iOS":[{"name":"Old phone","udid":"A-1","dataPathSize":5,"isAvailable":false},{"name":"New phone","udid":"B-2","dataPathSize":9,"lastUsedAt":"2026-01-02T00:00:00Z","isAvailable":true}]}}"#)
+                    default: Tool.run(arguments, seconds)
+                    }
+                }
+            }
+            context.run = quiet("p1\nfcwd\nn/\n")
             context.out = { output.append($0) }
             context.error = { errors.append($0) }
-            func json(_ arguments: [String]) throws -> [String: Any] {
+            func json(_ arguments: [String], exit: Int32 = 0) throws -> [String: Any] {
                 output = []
                 let status = AgentCommand.run(arguments + ["--json"], context)
-                try expect(status == 0, "\(arguments): \(status) \(errors)")
+                try expect(status == exit, "\(arguments): \(status) \(errors)")
                 return try JSONSerialization.jsonObject(with: Data(output.joined().utf8)) as! [String: Any]
             }
             func entries(_ report: [String: Any]) -> [[String: Any]] { report["entries"] as! [[String: Any]] }
@@ -609,11 +629,13 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             let reclaim = try json(["reclaim", "--min", "100k"])
             try expect(Set(paths(reclaim)) == ["code/web/node_modules", "code/it's rust/target", "code/py/.venv",
                                                 "Library/Caches/some.app", "Library/Caches/JetBrains",
-                                                "Downloads/Tool.dmg"], "candidates: \(paths(reclaim))")
+                                                "Downloads/Tool.dmg", "code/swift/.build", "code/odd/target"],
+                       "candidates: \(paths(reclaim))")
             func entry(_ path: String) -> [String: Any] { entries(reclaim)[paths(reclaim).firstIndex(of: path)!] }
             try expect(entry("code/it's rust/target")["command"] as? String
                        == "rm -rf -- '\(home.path)/code/it'\\''s rust/target'", "removes what was measured")
-            for path in ["code/py/.venv", "Library/Caches/JetBrains", "Downloads/Tool.dmg"] {
+            for path in ["code/py/.venv", "Library/Caches/JetBrains", "Downloads/Tool.dmg", "code/swift/.build",
+                         "code/odd/target"] {
                 try expect(entry(path)["command"] == nil && entry(path)["safety"] as? String == "review",
                            "left to a person: \(path)")
             }
@@ -632,9 +654,64 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             // Unread contents get no command.
             let shut = web.appendingPathComponent("node_modules/a")
             chmod(shut.path, 0)
-            let unread = try json(["reclaim", "code/web", "--min", "0"])
+            let unread = try json(["reclaim", "code/web", "--min", "0"], exit: 4)
             chmod(shut.path, 0o755)
             try expect(entries(unread).allSatisfy { $0["command"] == nil }, "partial: \(entries(unread))")
+
+            // What is in use, or was just changed, gets no command.
+            let web2 = web.path
+            for lsof in ["p9\nfcwd\nn\(web2)\n", "p9\nf3\nn\(web2)/node_modules/a/big.js\n"] {
+                try lsof.write(to: using, atomically: true, encoding: .utf8)
+                let row = entries(try json(["reclaim", "code/web", "--min", "0"]))[0]
+                try expect(row["command"] == nil && row["safety"] as? String == "review"
+                           && row["inUse"] as? Bool == true, "in use: \(row)")
+            }
+            try manager.removeItem(at: using)
+            context.now = Date()
+            let fresh = entries(try json(["reclaim", "code/web", "--min", "0"]))[0]
+            try expect(fresh["command"] == nil && fresh["inUse"] as? Bool == false && fresh["lastModified"] != nil,
+                       "just changed: \(fresh)")
+            context.now = Date().addingTimeInterval(5 * 86400)
+
+            let safe = try json(["reclaim", "--min", "100k", "--safety", "rebuildable"])
+            try expect(paths(safe).count == 2 && (safe["totals"] as? [String: Int])?.keys.sorted() == ["rebuildable"],
+                       "by safety: \(paths(safe))")
+            try expect(Set(paths(try json(["reclaim", "--min", "100k", "--category", "cargo"])))
+                       == ["code/it's rust/target", "code/odd/target"],
+                       "by category")
+
+            // Profiles, simulators, temporary leftovers and merged worktrees.
+            try write("extra/Library/Caches/tool/profile/Default/Cookies", 200_000)
+            try write("extra/Library/Developer/CoreSimulator/Devices/A-1/data", 200_000)
+            try write("extra/tmp/old/blob", 200_000)
+            try write("extra/repo/file", 2)
+            let extra = home.appendingPathComponent("extra"), repo = extra.appendingPathComponent("repo").path
+            for step in [["init", "-q", "-b", "main"], ["add", "file"],
+                         ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                          "commit", "-q", "-m", "one"],
+                         ["worktree", "add", "-q", "-b", "done", extra.path + "/done"]] {
+                try expect(Tool.run(["git", "-C", repo] + step, 20)?.status == 0, "git \(step)")
+            }
+            try write("extra/done/big", 200_000)
+            context.home = extra.path
+            context.elsewhere = Elsewhere(temporary: [extra.path + "/tmp"])
+            let more = try json(["reclaim", "extra", "--min", "100k"])
+            func row(_ end: String) throws -> [String: Any] {
+                guard let found = entries(more).first(where: { ($0["path"] as! String).hasSuffix(end) }) else {
+                    throw TestError("no \(end) in \(paths(more))")
+                }
+                return found
+            }
+            try expect(try row("Caches/tool")["command"] == nil, "a profile")
+            let devices = try row("CoreSimulator/Devices")
+            try expect((devices["advice"] as! String).contains("would free about 5 B (1 unavailable)")
+                       && (devices["devices"] as! [[String: Any]]).first?["name"] as? String == "New phone", "devices")
+            try expect(try row("tmp/old")["safety"] as? String == "review", "leftover")
+            try expect((try row("extra/done")["command"] as? String)?
+                .contains("worktree remove -- ") == true, "merged worktree \(try row("extra/done"))")
+            try manager.removeItem(at: extra)
+            context.home = home.path
+            context.elsewhere = Elsewhere()
 
             // A link counted outside a saved part means that part is scanned again.
             try write("pair/a/movie", 120_000)
@@ -929,6 +1006,12 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         // Held while an answer is owed, then dropped: it may be a reply cut off.
         try expect(pressed.takeProbe() != nil && pressed.feed(report(2)).isEmpty && !pressed.owed, "not acted on")
         try expect(pressed.feed([27]) + pressed.flush() == [.escape], "and the next press works")
+        // A cursor report cut off after its ESC, then a key: the key alone.
+        var cut = KeyParser()
+        _ = cut.ask()
+        _ = cut.feed([27])
+        _ = cut.flush()
+        try expect(cut.feed(Array("j".utf8)) == [.char("j")], "no invented Escape")
         // Unanswered questions are asked ever more slowly, and never share a place soon.
         var quiet = KeyParser()
         var places = [quiet.ask()]

@@ -10,6 +10,8 @@ enum Command {
         guard let program = arguments.first else { return nil }
         let rest = Array(arguments.dropFirst())
         if rest.first == "--tui" { return Array(rest.dropFirst()) }
+        // A named command is for the terminal however the program was run.
+        if let first = rest.first, AgentCommand.names.contains(first) { return rest }
         // Case matters: the executable in the bundle is "DiskTide".
         return program.split(separator: "/").last.map(String.init) == name ? rest : nil
     }

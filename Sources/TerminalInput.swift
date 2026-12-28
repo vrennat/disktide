@@ -20,7 +20,8 @@ enum Key: Equatable {
 // in order, so when that one arrives, the earlier reply is complete or gone.
 // The question is where the cursor is, after moving it to a place that numbers
 // the question, so each answer says which one it is. A lone ESC held while an
-// answer is owed is dropped, not acted on, if another sequence follows it.
+// answer is owed is dropped, not acted on, if another sequence follows it or
+// anything follows it late.
 struct KeyParser {
     private enum State {
         case ground, escape
@@ -40,6 +41,7 @@ struct KeyParser {
     // answer and is not yet taken for the key.
     private(set) var owed = false
     private var queries = 0
+    private var late = false   // A held ESC that nothing followed for a while.
     private var unanswered = 0   // Stalls in a row, which space out the asking.
     // 32 places that any terminal has.
     private var place: String { "\(queries / 8 % 4 + 1);\(queries % 8 + 2)" }
@@ -82,12 +84,14 @@ struct KeyParser {
                 }
             }
         case .escape:
+            let stale = late
+            late = false
             if byte == UInt8(ascii: "_") {
                 state = .underscore
             } else if byte == UInt8(ascii: "[") || byte == UInt8(ascii: "O") {
                 begin(.sequence)
             } else {
-                if !(owed && byte == 27) { result.append(.escape) }
+                if !(owed && (byte == 27 || stale)) { result.append(.escape) }
                 state = .ground
                 take(byte, into: &result)
             }
@@ -154,6 +158,7 @@ struct KeyParser {
             state = .orphan
             return [.escape]
         }
+        if state == .escape { late = true }
         guard waiting else { return [] }
         stalls += 1
         if stalls >= Self.patience << unanswered {

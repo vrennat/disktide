@@ -16,6 +16,8 @@ struct AgentOptions: Equatable {
     var minimum: Int64?
     var olderThan: Double?   // Days.
     var name: String?        // A shell pattern.
+    var category: String?
+    var safety: Candidate.Safety?
 
     struct Invalid: Error { let message: String }
 
@@ -44,6 +46,13 @@ struct AgentOptions: Equatable {
             case "--depth": depth = max(1, min(32, Int(try number(argument))))
             case "--older-than": olderThan = try number(argument)
             case "--name": name = try value(argument)
+            case "--category": category = try value(argument)
+            case "--safety":
+                let text = try value(argument)
+                guard let level = Candidate.Safety(rawValue: text) else {
+                    throw Invalid(message: "--safety is rebuildable, redownloadable or review")
+                }
+                safety = level
             case "--min":
                 let text = try value(argument)
                 guard let bytes = Self.bytes(text) else { throw Invalid(message: "not a size: \(text)") }
@@ -91,16 +100,22 @@ enum AgentCommand {
       --depth N          scan: levels of folders (default 1)
       --older-than DAYS  files: not modified for this long
       --name PATTERN     files: shell pattern for the name, such as '*.mov'
+      --category TEXT    reclaim: rows whose category contains this, such as cargo
+      --safety LEVEL     reclaim: rebuildable, redownloadable or review
       --logical          file lengths instead of space allocated
       --fresh            scan again instead of using a saved scan
       --max-age MINUTES  trust a saved scan this long (default 10; reclaim always scans)
-      --timeout SECONDS  stop scanning and report what was measured (default 600)
+      --timeout SECONDS  stop scanning and report what was measured (default 600). Checking
+                         and printing the results comes after, and can add to it
 
-    Exit status: 0 done, 1 failed, 2 wrong usage, 3 the time limit cut the scan short.
+    Exit status: 0 done, 1 failed, 2 wrong usage, 3 the time limit cut the scan short,
+    4 done but some entries could not be read, so sizes are low (see errors).
 
     For agents
       - Start with `reclaim --json`, then `scan --json` for what it does not cover.
       - safety is rebuildable, redownloadable or review. Ask the person before acting on review.
+      - A row in use, or changed in the last hour, is review with no command. inUse is a
+        snapshot: check again if time has passed.
       - Ask before removing anything. `show` lets them look at it first.
       - Sizes are not a promise of space freed: APFS clones and snapshots share blocks.
         Compare volume.freeBytes before and after.
@@ -114,6 +129,9 @@ enum AgentCommand {
         var directory = FileManager.default.currentDirectoryPath
         var environment = ProcessInfo.processInfo.environment
         var executable = Bundle.main.executableURL
+        var elsewhere = Elsewhere.system
+        var run: Runner = Tool.run
+        var now = Date()
         var out: (String) -> Void = { print($0) }
         var error: (String) -> Void = { fputs($0 + "\n", stderr) }
     }
@@ -128,6 +146,10 @@ enum AgentCommand {
         var safety: Candidate.Safety?
         var command: String?
         var advice: String?
+        var lastModified: String?
+        var inUse: Bool?
+        var sharedBlocks: Bool?
+        var devices: [Simulator]?
         var children: [Entry]?
     }
 
@@ -151,6 +173,7 @@ enum AgentCommand {
         var note = "Sizes are not a promise of space freed: clones and snapshots share blocks."
         var matched: Int?   // Nil when counting would mean checking every file.
         var matchedBytes: Int64?
+        var totals: [String: Int64]?   // reclaim: bytes by safety, without shared blocks.
         var entries: [Entry]
     }
 
@@ -172,7 +195,7 @@ enum AgentCommand {
             context.error("disktide: not a folder: \(TerminalText.clean(given))")
             return 1
         }
-        guard let (tree, date, timedOut) = measured(root, options, context) else {
+        guard let (tree, date, timedOut, saved) = measured(root, options, context) else {
             context.error("disktide: the scan did not stop at the time limit")
             return 3
         }
@@ -180,7 +203,7 @@ enum AgentCommand {
             context.error("disktide: \(TerminalText.clean(root.path)): \(problem)")
             return 1
         }
-        let report = report(tree, date, options, context)
+        let report = report(tree, date, saved, options, context)
         if options.json {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -189,7 +212,7 @@ enum AgentCommand {
         } else {
             context.out(text(report))
         }
-        return timedOut ? 3 : 0
+        return timedOut ? 3 : report.partial ? 4 : 0
     }
 
     // The scanner never follows links, so follow one given as the folder.
@@ -203,14 +226,14 @@ enum AgentCommand {
 
     // A recent saved scan of the folder or of one above it, else a new scan.
     private static func measured(_ root: URL, _ options: AgentOptions,
-                                 _ context: Context) -> (DiskTree, Date, Bool)? {
+                                 _ context: Context) -> (DiskTree, Date, Bool, Bool)? {
         // What to remove is only ever decided from a scan made now.
         if !options.fresh && options.command != "reclaim" {
             var above = root
             while true {
                 if let saved = SavedScan.load(above, in: context.cache),
                    -saved.date.timeIntervalSinceNow <= options.maxAge,
-                   let part = subtree(saved.tree, root) { return (part, saved.date, false) }
+                   let part = subtree(saved.tree, root) { return (part, saved.date, false, true) }
                 if above.path == "/" { break }
                 above = above.deletingLastPathComponent()
             }
@@ -237,7 +260,7 @@ enum AgentCommand {
         report(.clear)
         let tree = box.tree!
         if tree.end == .complete && tree.items[0].problem == nil { try? SavedScan.save(tree, in: context.cache) }
-        return (tree, Date(), timedOut)
+        return (tree, Date(), timedOut, false)
     }
 
     // The part of a saved scan under `root`, or nil if it is not all there.
@@ -295,7 +318,7 @@ enum AgentCommand {
         return DiskTree(root: root, items: items, stats: stats, end: tree.end, issues: [])
     }
 
-    private static func report(_ tree: DiskTree, _ date: Date, _ options: AgentOptions, _ context: Context) -> Report {
+    private static func report(_ tree: DiskTree, _ date: Date, _ saved: Bool, _ options: AgentOptions, _ context: Context) -> Report {
         let measure = options.measure
         let stamp = ISO8601DateFormatter()
         let base = tree.root.path
@@ -318,6 +341,7 @@ enum AgentCommand {
         var entries = [Entry]()
         var matched: Int?
         var matchedBytes: Int64?
+        var totals: [String: Int64]?
         switch options.command {
         case "files":
             var files = [Int]()
@@ -339,20 +363,48 @@ enum AgentCommand {
                 found.modified = stamp.string(from: modified)
                 entries.append(found)
             }
-            if cutoff == nil { matched = files.count }
+            // A saved scan may list files that are gone by now.
+            if cutoff == nil && !saved { matched = files.count }
         case "reclaim":
-            let found = Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
-                                home: context.home).candidates()
-            matched = found.count
-            matchedBytes = found.reduce(0) { $0 + tree.items[$1.id].usage[measure] }
-            entries = found.prefix(options.limit).map {
-                var entry = entry($0.id, $0.path, depth: 0)
-                entry.category = $0.category
-                entry.safety = $0.safety
-                entry.command = $0.command
-                entry.advice = $0.advice
-                return entry
+            var trees = [tree]
+            // The default run also looks where leftovers gather outside the home folder.
+            if folder(context.home)?.path == base {
+                for extra in context.elsewhere.temporary + [context.elsewhere.clones].compactMap({ $0 })
+                where extra != base && !extra.hasPrefix(base + "/") {
+                    if let root = folder(extra), let other = measured(root, options, context) { trees.append(other.0) }
+                }
             }
+            let activity = Activity.now(context.run)
+            var rows = [Entry]()
+            for tree in trees {
+                let found = Reclaim(tree: tree, measure: measure, minimum: options.minimum ?? 10_000_000,
+                                    home: context.home, elsewhere: context.elsewhere, activity: activity,
+                                    run: context.run, now: context.now).candidates()
+                for item in found {
+                    if let wanted = options.category, item.category.range(of: wanted, options: .caseInsensitive) == nil {
+                        continue
+                    }
+                    if let wanted = options.safety, item.safety != wanted { continue }
+                    var row = Entry(path: item.path, bytes: tree.items[item.id].usage[measure],
+                                    kind: kind(tree.items[item.id].kind))
+                    row.category = item.category
+                    row.safety = item.safety
+                    row.command = item.command
+                    row.advice = item.advice
+                    row.lastModified = item.modified.map(stamp.string)
+                    row.inUse = item.inUse
+                    row.sharedBlocks = item.sharedBlocks ? true : nil
+                    row.devices = item.devices
+                    rows.append(row)
+                }
+            }
+            rows.sort { ($0.bytes, $1.path) > ($1.bytes, $0.path) }
+            matched = rows.count
+            let counted = rows.filter { $0.sharedBlocks != true }
+            matchedBytes = counted.reduce(0) { $0 + $1.bytes }
+            totals = Dictionary(grouping: counted) { $0.safety?.rawValue ?? "" }
+                .mapValues { $0.reduce(0) { $0 + $1.bytes } }
+            entries = Array(rows.prefix(options.limit))
         default:
             entries = list(0, depth: options.depth)
             matched = tree.items[0].children.filter {
@@ -370,7 +422,7 @@ enum AgentCommand {
                       ageSeconds: max(0, Int(-date.timeIntervalSinceNow)), partial: tree.partial,
                       warning: tree.partial ? tree.warning : nil, errors: tree.stats.errorCounts,
                       summarizedEntries: tree.stats.grouped, volume: volume, matched: matched,
-                      matchedBytes: matchedBytes, entries: entries)
+                      matchedBytes: matchedBytes, totals: totals, entries: entries)
     }
 
     private static func kind(_ kind: ItemKind) -> String {
@@ -400,11 +452,19 @@ enum AgentCommand {
                     // Never on one line: zsh does not treat # as a comment when typed.
                     lines.append("           \(entry.advice ?? "")")
                     lines.append("           " + (entry.command.map { "$ " + $0 } ?? "no command"))
+                    for device in (entry.devices ?? []).prefix(8) {
+                        lines.append("           \(size(device.bytes))  \(TerminalText.clean(device.name))  "
+                            + "\(device.udid)  last used \(device.lastUsed?.prefix(10) ?? "never")"
+                            + (device.available ? "" : "  unavailable"))
+                    }
                 }
                 add(entry.children ?? [], indent: indent + "  ")
             }
         }
         add(report.entries, indent: "")
+        for (level, bytes) in (report.totals ?? [:]).sorted(by: { $0.key < $1.key }) {
+            lines.append("\(size(bytes))  \(level)")
+        }
         if let bytes = report.matchedBytes {
             lines.append("\(report.matched ?? 0) candidates, \(ByteText.short(bytes)) in all. Nothing was removed.")
         } else if report.entries.isEmpty {
@@ -441,29 +501,16 @@ enum AgentCommand {
             context.out("Not in Rex. Run this in a terminal:\n" + full.map(TerminalText.quoted).joined(separator: " "))
             return 0
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["rex", "run", "--json", "--focus=false", "--label", "DiskTide", "--", executable.path]
-            + arguments
-        process.environment = context.environment
-        let output = Pipe(), done = DispatchSemaphore(value: 0)
-        process.standardOutput = output
-        process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch {
-            context.error("disktide: could not run rex")
-            return 1
-        }
-        if done.wait(timeout: .now() + min(options.timeout, 30)) == .timedOut {
-            kill(process.processIdentifier, SIGKILL)
+        let command = ["rex", "run", "--json", "--focus=false", "--label", "DiskTide", "--", executable.path]
+        guard let reply = context.run(command + arguments, min(options.timeout, 30)) else {
             context.error("disktide: rex did not answer in time")
             return 3
         }
-        let reply = output.fileHandleForReading.readDataToEndOfFile()
-        guard process.terminationStatus == 0 else {
+        guard reply.status == 0 else {
             context.error("disktide: rex could not open a tab")
             return 1
         }
-        context.out(String(decoding: reply, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        context.out(reply.output.trimmingCharacters(in: .whitespacesAndNewlines))
         return 0
     }
 }
