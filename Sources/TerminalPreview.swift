@@ -66,6 +66,7 @@ struct PreviewView {
     var graphics = false
     var cell = CellSize()
     var zoomed = false
+    var inline = false   // Under the list, as a look at the selection.
 }
 
 // Where the terminal should draw the real picture, over the blank cells.
@@ -104,6 +105,13 @@ struct PreviewPanel {
             guard room >= 6 else { break }
             let name = TerminalText.clean(tab.url.lastPathComponent)
             let length = min(room - 4, TerminalText.width(name))
+            // A look at the selection is not a tab yet, so has nothing to close.
+            if view.inline {
+                bar = "\u{1B}[1m" + TerminalText.fit(name, min(width, TerminalText.width(name))) + "\u{1B}[0m"
+                used = min(width, TerminalText.width(name))
+                hits = []
+                break
+            }
             let label = " " + TerminalText.fit(name, length) + " × "
             let style = index == view.tabs.active ? "\u{1B}[7;1m" : "\u{1B}[2m"
             // An unkept tab is slanted: the next selection replaces it.
@@ -139,7 +147,8 @@ struct PreviewPanel {
             let fit = TerminalGraphics.fit(width: shown.image.width, height: shown.image.height,
                                            columns: width, rows: room, cell: view.cell)
             guard room > 0 else { break }
-            let left = (width - fit.columns) / 2, above = (room - fit.rows) / 2
+            let left = view.inline ? 0 : (width - fit.columns) / 2
+            let above = view.inline ? 0 : (room - fit.rows) / 2
             lines += Array(repeating: blank, count: above)
             if view.graphics {
                 picture = PicturePlace(column: left, row: Self.header + above, columns: fit.columns,

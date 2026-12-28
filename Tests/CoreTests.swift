@@ -89,6 +89,9 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             ("preview tabs follow the selection until kept", previewTabs),
             ("preview reads text safely and refuses what it should not read", previewFiles),
             ("preview panel fits, clicks and places pictures", previewScreen),
+            ("tall terminals show the selection beside the chart", peeking),
+            ("the chart is a picture where the terminal draws them", smoothChart),
+            ("downloaded and huge files wait for Space", heldBack),
             ("graphics reply split at every byte is never typed keys", graphicsReply),
             ("highlighting keeps every character", highlighting),
             ("saved scan round trip and damaged files", savedScan),
@@ -574,6 +577,65 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
         let narrow = TerminalScreen(&state, width: 60, height: 20, palette: TerminalPalette(),
                                     preview: PreviewView(tabs: state.preview, content: text))
         try expect(narrow.layout.panel!.column == 0 && narrow.layout.rows.isEmpty, "narrow shows only the panel")
+    }
+
+    private static func peeking() throws {
+        setlocale(LC_CTYPE, "en_US.UTF-8")
+        let root = Script(1, [("a.txt", file(11, 80, 40000)), ("b.txt", file(12, 8, 100))])
+        var state = TerminalState(tree: run(root))
+        try expect(state.peek(width: 200, height: 60)?.lastPathComponent == "a.txt", "tall terminals peek")
+        try expect(state.peek(width: 200, height: 30) == nil && state.peek(width: 80, height: 60) == nil, "no room")
+        var tabs = PreviewTabs()
+        tabs.follow(state.peek(width: 200, height: 60)!, note: nil)
+        let picture = PreviewContent(meta: "PNG", body: .picture(PreviewPicture(
+            image: FilePreview.bitmap(width: 400, height: 200)!.makeImage()!)))
+        let screen = TerminalScreen(&state, width: 200, height: 60, palette: TerminalPalette(),
+                                    preview: PreviewView(tabs: tabs, content: picture, graphics: true, inline: true))
+        let column = screen.layout.listColumn
+        try expect(screen.layout.chart != nil && screen.layout.panel?.column == column, "chart and file together")
+        try expect(screen.layout.target(column: column + 2, row: 3) == .row(state.ids[1]), "list above")
+        try expect(screen.layout.target(column: column + 2, row: 20) == .preview, "file below")
+        let place = screen.picture!
+        try expect(place.column == column && place.row > 4 && place.row + place.rows <= 58, "picture under the list")
+        for line in screen.lines {
+            let plain = line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+            try expect(TerminalText.width(plain) <= 200 && !plain.contains("×"), "fits, nothing to close: \(plain)")
+        }
+        let footer = screen.lines.last!.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        try expect(footer.contains("space preview"), "the panel's keys wait for the panel")
+        state.followSelection()
+        try expect(state.peek(width: 200, height: 60) == nil, "an open preview takes over")
+    }
+
+    private static func smoothChart() throws {
+        let root = Script(1, [("a", file(11, 80, 40000)), ("b", file(12, 8, 100))])
+        var state = TerminalState(tree: run(root))
+        let screen = TerminalScreen(&state, width: 120, height: 40, palette: TerminalPalette(), smooth: CellSize())
+        let (spec, chart) = screen.smooth!
+        try expect(screen.lines[10].hasPrefix(String(repeating: " ", count: spec.columns)), "no blocks under the picture")
+        let image = spec.image(chart)!
+        try expect(image.width <= ChartPicture.longest && image.height <= ChartPicture.longest
+                   && image.width == image.height * spec.columns * 8 / (spec.rows * 16), "keeps the cells' shape")
+        let again = TerminalScreen(&state, width: 120, height: 40, palette: TerminalPalette(), smooth: CellSize())
+        try expect(again.smooth!.0 == spec, "an unchanged chart is not sent again")
+        state.move(1)
+        let moved = TerminalScreen(&state, width: 120, height: 40, palette: TerminalPalette(), smooth: CellSize())
+        try expect(moved.smooth!.0 != spec, "the highlight follows the selection")
+    }
+
+    private static func heldBack() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("held-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let local = folder.appendingPathComponent("local.txt"), fetched = folder.appendingPathComponent("fetched.txt")
+        let large = folder.appendingPathComponent("large.tif")
+        for url in [local, fetched, large] { try Data("x".utf8).write(to: url) }
+        let mark = "0081;0;Browser;"
+        try expect(setxattr(fetched.path, "com.apple.quarantine", mark, mark.utf8.count, 0, 0) == 0, "marked")
+        try expect(truncate(large.path, FilePreview.peekLimit + 1) == 0, "grown")
+        try expect(FilePreview.held(local) == nil, "a local file shows by itself")
+        try expect(FilePreview.held(fetched)?.hasPrefix("Downloaded") == true, "a download waits")
+        try expect(FilePreview.held(large)?.hasPrefix("Large") == true, "a huge file waits")
     }
 
     private static func graphicsReply() throws {

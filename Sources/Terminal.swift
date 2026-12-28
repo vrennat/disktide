@@ -183,9 +183,12 @@ enum Terminal {
         var wanted: (request: PreviewJob.Request, since: ContinuousClock.Instant)?
         var sent: (request: PreviewJob.Request, id: Int)?   // The picture the terminal holds.
         var picture = 0
-        let firstPicture = Int(getpid()) % 100_000 * 1000 + 1000
+        let firstPicture = Int(getpid()) % 100_000 * 2000 + 1000
         let notice = Notice()
+        var wheel: (spec: ChartPicture, id: Int)?   // The chart the terminal holds.
+        var wheels = 0
         defer {
+            if let wheel { emit(TerminalGraphics.delete(id: wheel.id)) }
             loading?.cancel()
             if let sent { emit(TerminalGraphics.delete(id: sent.id)) }
         }
@@ -200,7 +203,7 @@ enum Terminal {
             _ = ioctl(STDOUT_FILENO, UInt(TIOCGWINSZ), &window)
             let now = (Int(window.ws_col), Int(window.ws_row))
             // Clearing the screen drops pictures, so send the next one again.
-            if now != size { size = now; dirty = true; sent = nil; emit("\u{1B}[2J") }
+            if now != size { size = now; dirty = true; sent = nil; wheel = nil; emit("\u{1B}[2J") }
             var cell = CellSize()
             if window.ws_col > 0, window.ws_row > 0, window.ws_xpixel >= window.ws_col, window.ws_ypixel >= window.ws_row {
                 cell = CellSize(width: Int(window.ws_xpixel / window.ws_col), height: Int(window.ws_ypixel / window.ws_row))
@@ -208,7 +211,10 @@ enum Terminal {
             if let text = notice.take() { status = text; dirty = true }
 
             // Load what the active tab asks for, once the selection settles.
-            if let tab = state?.preview.current, tab.note == nil {
+            let looking = state?.peek(width: size.0, height: size.1).map {
+                PreviewTab(url: $0, note: FilePreview.held($0))
+            }
+            if let tab = state?.preview.current ?? looking, tab.note == nil {
                 // Twice the cell size keeps pictures sharp on dense screens.
                 let request = PreviewJob.Request(url: tab.url, page: tab.page,
                                                  pixels: max(size.0 * cell.width, size.1 * cell.height) * 2)
@@ -275,21 +281,25 @@ enum Terminal {
             if dirty, job == nil, var current = state {
                 var view: PreviewView?
                 var ready: PreviewJob.Result?
-                if let tab = current.preview.current {
+                var tabs = current.preview
+                let look = current.peek(width: size.0, height: size.1)
+                if let look { tabs.follow(look, note: FilePreview.held(look)) }
+                if let tab = tabs.current {
                     if let note = tab.note {
                         ready = .init(content: PreviewContent(meta: "Not read", body: .note(note)), png: nil)
                     } else if shown?.request.url == tab.url {
                         ready = shown?.result   // Keeps the last page up while the next one loads.
                     }
-                    view = PreviewView(tabs: current.preview, content: ready?.content,
-                                       graphics: graphics, cell: cell, zoomed: zoomed)
+                    view = PreviewView(tabs: tabs, content: ready?.content, graphics: graphics,
+                                       cell: cell, zoomed: zoomed, inline: look != nil)
                 }
                 let next = TerminalScreen(&current, width: size.0, height: size.1, palette: palette, status: status,
                                           age: savedAt.map { TerminalText.age(since: $0) }, pointer: pointer,
-                                          preview: view)
+                                          preview: view, smooth: graphics ? cell : nil)
                 state = current
                 screen = next
                 var drawing = ""
+                var behind = false
                 if let place = next.picture, let png = ready?.png, let request = shown?.request {
                     if sent?.request != request {
                         if let sent { drawing += TerminalGraphics.delete(id: sent.id) }
@@ -303,8 +313,29 @@ enum Terminal {
                     drawing += TerminalGraphics.delete(id: old.id)
                     sent = nil
                 }
+                if let (spec, chart) = next.smooth {
+                    let old = wheel
+                    // Held keys outrun the drawing, so only the last one gets a new wheel.
+                    var queued = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+                    behind = wheel?.spec != spec && poll(&queued, 1, 0) > 0
+                    if wheel?.spec != spec, !behind, let png = spec.image(chart).flatMap(TerminalGraphics.png) {
+                        wheels += 1
+                        // Ids of its own, apart from the preview's.
+                        wheel = (spec, firstPicture + 1000 + wheels % 1000)
+                        drawing += TerminalGraphics.transmit(png, id: wheel!.id)
+                    }
+                    if let wheel {
+                        drawing += TerminalGraphics.place(id: wheel.id, column: 0, row: TerminalLayout.top,
+                                                          fit: (spec.columns, spec.rows, true))
+                    }
+                    // The old one goes only once the new one covers it.
+                    if let old, old.id != wheel?.id { drawing += TerminalGraphics.delete(id: old.id) }
+                } else if let old = wheel {
+                    drawing += TerminalGraphics.delete(id: old.id)
+                    wheel = nil
+                }
                 paint(next.lines, graphics: drawing)
-                dirty = false
+                dirty = behind
                 let folder = current.tree.url(current.navigation.current).path
                 if folder != titled { emit(TerminalTitle.sequence(folder)); titled = folder }
                 if reported == nil { report(.idle) }   // Opened from a saved scan.
@@ -351,7 +382,8 @@ enum Terminal {
                 case .click(let column, let row), .wheel(_, let column, let row):
                     pointer = (column, row)
                     switch screen?.layout.target(column: column, row: row) {
-                    case .preview?, .tab?, .closeTab?: overPanel = true
+                    // The wheel over a peek still moves the selection.
+                    case .preview?, .tab?, .closeTab?: overPanel = current.preview.isOpen
                     default: break
                     }
                 default: pointer = nil
@@ -415,6 +447,7 @@ enum Terminal {
                     shown = nil
                     wanted = nil
                     sent = nil
+                    wheel = nil
                     emit("\u{1B}[2J")
                     continue
                 case .char("o"), .char("f"):
@@ -435,7 +468,7 @@ enum Terminal {
                     switch hit {
                     case .tab(let index): current.preview.select(index)
                     case .closeTab(let index): current.preview.close(index)
-                    case .preview: break
+                    case .preview: if !open { current.followSelection() }
                     // A second click on a file previews it.
                     case .row(let id) where current.tree.items[id].kind != .folder && id == current.selected:
                         current.followSelection()

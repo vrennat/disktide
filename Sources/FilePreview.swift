@@ -218,6 +218,21 @@ enum FilePreview {
                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
+    // What the view under the list leaves alone until asked: a file that came
+    // from somewhere else should not reach a decoder just by being passed over,
+    // and a huge one should not start decoding.
+    static let peekLimit: Int64 = 50_000_000
+    static func held(_ url: URL) -> String? {
+        if getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
+            return "Downloaded file. Press Space to preview it."
+        }
+        var info = stat()
+        if lstat(url.path, &info) == 0, info.st_size > peekLimit {
+            return "Large file (\(ByteText.short(info.st_size))). Press Space to preview it."
+        }
+        return nil
+    }
+
     // "Open" hands a file to another app, so it takes a list of types that are
     // only viewed there. Everything else stays in Finder.
     private static let viewable: [UTType] = [.image, .audiovisualContent, .pdf, .plainText, .sourceCode, .json, .yaml,
