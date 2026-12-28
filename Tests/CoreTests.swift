@@ -671,6 +671,18 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
                            && row["inUse"] as? Bool == true, "in use: \(row)")
             }
             try manager.removeItem(at: using)
+            final class Count: @unchecked Sendable { var listings = 0 }
+            let count = Count(), usual = context.run
+            context.run = { arguments, seconds in
+                guard arguments[0] == "lsof" else { return usual(arguments, seconds) }
+                count.listings += 1
+                return count.listings == 1 ? (0, "p1\nfcwd\nn/\n")
+                    : (0, "p9\nf3\nn\(web2)/node_modules/a/big.js\nf4\nn\(home.path)/code/it's rust/target/debug/bin\n")
+            }
+            let late = try json(["reclaim", "--min", "100k", "--safety", "rebuildable", "--limit", "1"])
+            try expect(entries(late).isEmpty && (late["totals"] as? [String: Int])?.isEmpty == true,
+                       "nothing opened meanwhile is offered: \(late)")
+            context.run = usual
             context.now = Date()
             let fresh = entries(try json(["reclaim", "code/web", "--min", "0"]))[0]
             try expect(fresh["command"] == nil && fresh["inUse"] as? Bool == false && fresh["lastModified"] != nil,
@@ -743,10 +755,15 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             var candidate = Candidate(id: 0, path: extra.path + "/tmp/twin", category: "", safety: .rebuildable,
                                       command: "rm", advice: "", mark: FileMark(extra.appendingPathComponent("tmp/twin")))
             var unused = Set<[UInt64]>()
-            candidate.modified = Reclaim.inspect(candidate.path, project: nil, worktree: false, &unused).modified
+            let looked = Reclaim.inspect(candidate.path, project: nil, worktree: false, &unused)
+            (candidate.modified, candidate.whole) = (looked.modified, looked.whole)
             var deep = candidate
             candidate.confirm(Activity())
             try expect(candidate.command != nil, "unchanged")
+            var grown = candidate
+            grown.whole.logical -= 1   // As if it had been smaller when measured.
+            grown.confirm(Activity())
+            try expect(grown.command == nil, "size changed, dates not")
             var opened = candidate
             opened.confirm(Activity(open: [candidate.path + "/x"]))
             try expect(opened.command == nil && opened.inUse == true, "opened meanwhile")

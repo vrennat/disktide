@@ -398,16 +398,16 @@ enum AgentCommand {
                                     home: context.home, elsewhere: context.elsewhere, activity: activity,
                                     run: context.run, now: context.now).candidates(&seen)
             }
-            func wanted(_ item: Candidate) -> Bool {
-                (options.category.map { item.category.range(of: $0, options: .caseInsensitive) != nil } ?? true)
-                    && (options.safety.map { item.safety == $0 } ?? true)
-            }
-            if found.contains(where: \.unread) { (partial, errors["Unreadable when checked"]) = (true, found.filter(\.unread).count) }
-            var kept = found.filter(wanted).sorted { ($0.usage[measure], $1.path) > ($1.usage[measure], $0.path) }
-            // Only what is about to be printed needs its command to still hold.
+            // Every command is checked again before anything is filtered or counted.
             let latest = Activity.now(context.run)
-            for index in kept.indices.prefix(options.limit) { kept[index].confirm(latest) }
-            rows = kept.filter(wanted).map { item in
+            for index in found.indices { found[index].confirm(latest) }
+            let unread = found.filter(\.unread).count
+            if unread > 0 { (partial, errors["Unreadable when checked"]) = (true, unread) }
+            let kept = found.filter {
+                (options.category.map($0.category.localizedCaseInsensitiveContains) ?? true)
+                    && (options.safety ?? $0.safety) == $0.safety
+            }.sorted { ($0.usage[measure], $1.path) > ($1.usage[measure], $0.path) }
+            rows = kept.map { item in
                 var row = Entry(path: item.path, bytes: item.usage[measure], kind: item.folder ? "folder" : "file")
                 row.category = item.category
                 row.safety = item.safety

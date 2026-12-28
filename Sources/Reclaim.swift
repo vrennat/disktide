@@ -28,6 +28,7 @@ struct Candidate: Equatable, Sendable {
 
     var project: String?         // The folder a build of it runs in.
     var worktree = false
+    var whole = Usage()          // Every file in it, however its links are counted.
 
     mutating func withhold(_ reason: String) { (safety, command, advice) = (.review, nil, reason) }
 
@@ -38,11 +39,15 @@ struct Candidate: Equatable, Sendable {
         var ignored = Set<[UInt64]>()
         let after = Reclaim.inspect(path, project: project, worktree: worktree, &ignored)
         if after.unread { unread = true }
-        if after.hazard != nil || after.modified != modified || mark == nil || mark != FileMark(URL(fileURLWithPath: path)) {
+        let use = activity.flatMap { $0.use(of: path, project: worktree ? path : project) }
+        inUse = activity.map { _ in use != nil }
+        // Size too: a copy can keep the old dates.
+        if after.hazard != nil || after.modified != modified || after.whole != whole || mark == nil
+            || mark != FileMark(URL(fileURLWithPath: path)) {
             withhold(after.hazard ?? "It changed while being checked. Run again.")
-        } else if let use = activity.map({ $0.use(of: path, project: worktree ? path : project) })
-            ?? "Could not tell whether it is in use." {
-            inUse = activity.map { _ in true }
+        } else if activity == nil {
+            withhold("Could not tell whether it is in use.")
+        } else if let use {
             withhold(use)
         }
     }
@@ -136,19 +141,19 @@ struct Reclaim {
     // What is there now, read after the scan: the newest change, and why the
     // contents need a person, if they do.
     static func inspect(_ path: String, project: String?, worktree: Bool,
-                        _ seen: inout Set<[UInt64]>) -> (modified: Date?, hazard: String?, usage: Usage, unread: Bool) {
+                        _ seen: inout Set<[UInt64]>) -> (modified: Date?, hazard: String?, usage: Usage, unread: Bool, whole: Usage) {
         let unreadable = "Not all of it could be read. Look before removing."
-        var usage = Usage()
+        var usage = Usage(), whole = Usage()
         var latest = 0, device: dev_t?, hazard: String?, unread = false
         let name = (path as NSString).lastPathComponent
         let projectless = project == nil && !worktree
         let venv = name.hasSuffix("venv"), output = name == "target" || name == ".build"
         // fts, because this visits every file of every match.
-        guard let start = strdup(path) else { return (nil, unreadable, usage, true) }
+        guard let start = strdup(path) else { return (nil, unreadable, usage, true, whole) }
         defer { free(start) }
         var paths: [UnsafeMutablePointer<CChar>?] = [start, nil]
         guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return (nil, unreadable, usage, true)
+            return (nil, unreadable, usage, true, whole)
         }
         defer { fts_close(walk) }
         errno = 0
@@ -167,10 +172,12 @@ struct Reclaim {
             latest = max(latest, info.pointee.st_mtimespec.tv_sec)
             if info.pointee.st_dev != device ?? info.pointee.st_dev { hazard = "Another volume is mounted inside." }
             device = device ?? info.pointee.st_dev
+            let size = Usage(allocated: info.pointee.st_blocks * 512,
+                             logical: kind == FTS_F ? info.pointee.st_size : 0)
+            _ = whole.add(size)
             if info.pointee.st_nlink < 2 || kind == FTS_D
                 || seen.insert([UInt64(truncatingIfNeeded: info.pointee.st_dev), info.pointee.st_ino]).inserted {
-                _ = usage.add(Usage(allocated: info.pointee.st_blocks * 512,
-                                    logical: kind == FTS_F ? info.pointee.st_size : 0))
+                _ = usage.add(size)
             }
             let level = entry.pointee.fts_level
             guard level > 0 else { continue }
@@ -204,7 +211,7 @@ struct Reclaim {
             }
         }
         if errno != 0 { (hazard, unread) = (unreadable, true) }
-        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard, usage, unread)
+        return (latest == 0 ? nil : Date(timeIntervalSince1970: Double(latest)), hazard, usage, unread, whole)
     }
 
     // Only the age, to tell whether something is a leftover.
@@ -219,7 +226,7 @@ struct Reclaim {
         let folder = tree.items[id].kind == .folder
         let remove = (folder ? "rm -rf -- " : "rm -- ") + TerminalText.quoted(path)
         let mark = FileMark(URL(fileURLWithPath: path))   // Before looking through it.
-        let (modified, hazard, usage, unseen) = Self.inspect(path, project: match.project, worktree: match.worktree, &seen)
+        let (modified, hazard, usage, unseen, whole) = Self.inspect(path, project: match.project, worktree: match.worktree, &seen)
         let item = tree.items[id]
         let use = activity?.use(of: path, project: match.worktree ? path : match.project)
         var result = Candidate(id: id, path: path, category: match.category, safety: match.safety,
@@ -227,7 +234,7 @@ struct Reclaim {
                                    : match.command?(TerminalText.quoted(path)) ?? remove,
                                advice: match.advice, modified: modified, inUse: activity.map { _ in use != nil },
                                sharedBlocks: match.shared, usage: usage, mark: mark, folder: folder,
-                               unread: unseen, project: match.project, worktree: match.worktree)
+                               unread: unseen, project: match.project, worktree: match.worktree, whole: whole)
         let unread = folder && (item.unfinished || item.issueCount > 0)
             ? "Not all of it could be read. Look before removing." : nil
         let blocked = unread ?? hazard ?? use
