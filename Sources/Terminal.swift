@@ -194,13 +194,13 @@ enum Terminal {
         var wheels = 0
         defer {
             if let wheel { emit(TerminalGraphics.delete(id: wheel.id)) }
+            FilePreview.removeCopies()   // A decode cut off by quitting cannot.
             loading?.cancel()
             if let sent { emit(TerminalGraphics.delete(id: sent.id)) }
         }
         // Every terminal answers about its device, after any graphics reply.
         emit(TerminalGraphics.query + "\u{1B}[c")
         parser.negotiating = true
-        let asked = ContinuousClock.now
         emit(TerminalTitle.sequence(titled))
         func report(_ status: ProgramStatus) {
             if status != reported { emit(status.sequence); reported = status }
@@ -216,7 +216,6 @@ enum Terminal {
             if window.ws_col > 0, window.ws_row > 0, window.ws_xpixel >= window.ws_col, window.ws_ypixel >= window.ws_row {
                 cell = CellSize(width: Int(window.ws_xpixel / window.ws_col), height: Int(window.ws_ypixel / window.ws_row))
             }
-            if ContinuousClock.now - asked > .seconds(10) { parser.negotiating = false }
             if let text = notice.take() { status = text; dirty = true }
 
             // Load what the active tab asks for, once the selection settles.
@@ -368,6 +367,7 @@ enum Terminal {
                 input = parser.feed(Array(buffer[0..<count]))
             } else {
                 input = parser.flush()
+                if parser.takeProbe() { emit("\u{1B}[c") }
             }
             for key in input {
                 if key == .char("q") || key == .char("\u{3}") {

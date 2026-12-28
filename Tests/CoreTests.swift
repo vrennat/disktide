@@ -517,6 +517,13 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             guard case .note = load(through).body else { return try expect(false, "not through a link") }
             try expect(!FilePreview.openable(through), "not opened through a link")
 
+            // Quitting removes the copies that decodes still hold.
+            let copies = FilePreview.Copies()
+            let copy = copies.add(Data("x".utf8), named: "docx")!
+            copies.close()
+            try expect(!FileManager.default.fileExists(atPath: copy.path), "removed")
+            try expect(copies.add(Data("x".utf8), named: "docx") == nil, "and none made after")
+
             // Older Office formats can carry macros.
             for name in ["a.xls", "a.xlt", "a.doc", "a.ppt", "a.pps", "a.xlsm", "a.docm", "a.ods"] {
                 let url = root.appendingPathComponent("office-\(name)")
@@ -739,13 +746,27 @@ private func run(_ root: Script, cancel: () -> Bool = { false }) -> DiskTree {
             got += waiting.feed(Array(answer[split...]))
             try expect(got == [.graphics] && !waiting.negotiating, "awaited, paused at \(split): \(got)")
         }
-        // A reply cut short gives the keyboard back.
-        for cut in ["\u{1B}_G", "\u{1B}_Gi=", "\u{1B}_Gi=31;", "\u{1B}_Gi=31;O", "\u{1B}_Gi=31;OK", "\u{1B}_Gi=31;EIN"] {
-            var short = KeyParser()
-            _ = short.feed(Array(cut.utf8))
-            for _ in 0..<200 { _ = short.flush() }
-            try expect(short.feed(Array("q".utf8)) == [.char("q")], "after \(cut.dropFirst())")
+        // A reply cut short: the stall asks again, and that answer frees the keys.
+        let device = Array("\u{1B}[?62c".utf8)
+        for negotiating in [true, false] {
+            for cut in ["\u{1B}_", "\u{1B}_G", "\u{1B}_Gi=31;OK", "\u{1B}_Gi=31;EINVAL:", "\u{1B}_Gi=31;OK\u{1B}",
+                        "\u{1B}[", "\u{1B}[?6"] {
+                var short = KeyParser()
+                short.negotiating = negotiating
+                _ = short.feed(Array(cut.utf8))
+                for _ in 0..<KeyParser.patience { try expect(short.flush().isEmpty, "waits") }
+                try expect(short.takeProbe() && !short.takeProbe(), "asks once: \(cut.dropFirst())")
+                let got = short.feed(device) + short.feed(Array("q".utf8))
+                try expect(got == [.char("q")], "after \(cut.dropFirst()): \(got)")
+            }
         }
+        var pressed = KeyParser()
+        pressed.negotiating = true
+        _ = pressed.feed([27])
+        for _ in 0..<KeyParser.patience { _ = pressed.flush() }
+        try expect(pressed.takeProbe() && pressed.feed(device) == [.escape], "Escape while awaiting")
+        var other = KeyParser()
+        try expect(other.feed(Array("\u{1B}_Gi=5,p=1;OK\u{1B}\\".utf8)).isEmpty, "any framed reply is swallowed")
         var lost = KeyParser()
         try expect(lost.feed(Array("\u{1B}_Gi=\u{3}".utf8)) == [.char("\u{3}")], "Control-C gets out")
 

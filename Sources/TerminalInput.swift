@@ -14,9 +14,10 @@ enum Key: Equatable {
 // Pointer motion arrives fast enough that reads often end inside a sequence.
 // The parser keeps its place between reads: parsed early, its ESC would go back
 // a folder and the "m" ending a button release would switch the measure.
-// What it holds is bounded, and nothing that reads as the graphics reply is ever
-// a key, however slowly it arrives. A byte the reply cannot hold ends it, so a
-// reply cut short does not swallow what is typed after it.
+// What it holds is bounded, and nothing inside a reply is ever a key, however
+// slowly it arrives: time alone cannot tell a late reply from a lost one. A
+// stalled one is settled by asking the terminal another question. Answers come
+// in order, so when that one arrives, the earlier reply is complete or gone.
 struct KeyParser {
     private enum State {
         case ground, escape
@@ -30,11 +31,18 @@ struct KeyParser {
     private var body = [UInt8]()   // Of a reply or sequence, never past `longest`.
     private var overflowed = false
     private var stalls = 0
+    private var stuck = false
+    static let patience = 80   // Flushes, about two seconds.
     // Until the terminal has answered, a lone ESC may be the start of its reply
     // and is not yet taken for the key.
     var negotiating = false
     var held: Int { body.count }
-    var waiting: Bool { [.escape, .underscore, .sequence].contains(state) }
+    var waiting: Bool { ![.ground, .orphan, .orphanUnderscore].contains(state) }
+    // True once for each stall: the caller then asks about the device.
+    mutating func takeProbe() -> Bool {
+        defer { stuck = false }
+        return stuck
+    }
 
     mutating func feed(_ bytes: [UInt8]) -> [Key] {
         stalls = 0
@@ -71,6 +79,8 @@ struct KeyParser {
         case .underscore, .orphanUnderscore:
             if byte == UInt8(ascii: "G") {
                 begin(.reply)
+            } else if byte == 27 {
+                state = .escape   // A reply that never got further.
             } else {
                 // Alt with an underscore. A given-up ESC has been reported.
                 if state == .underscore { result += [.escape, .char("_")] }
@@ -80,7 +90,7 @@ struct KeyParser {
         case .reply:
             if byte == 27 {
                 state = .replyEscape
-            } else if !continuesReply(byte) {   // So the rest was lost.
+            } else if byte < 32 {   // No reply holds these, so it was lost.
                 state = .ground
                 take(byte, into: &result)
             } else {
@@ -92,7 +102,7 @@ struct KeyParser {
                     result.append(.graphics)
                 }
                 begin(.ground)
-            } else {   // Any other ESC means the rest of the reply was lost.
+            } else if byte != 27 {   // Any other ESC means the rest was lost.
                 state = .escape
                 take(byte, into: &result)
             }
@@ -111,18 +121,6 @@ struct KeyParser {
         }
     }
 
-    // The reply to the query is OK, or a code in capitals, a colon and any text.
-    private func continuesReply(_ byte: UInt8) -> Bool {
-        guard byte >= 32, byte != 127 else { return false }
-        if overflowed { return true }
-        let text = String(decoding: body + [byte], as: UTF8.self)
-        let start = "i=\(TerminalGraphics.queryID);"
-        if (start + "OK").hasPrefix(text) { return true }
-        guard text.hasPrefix(start + "E") else { return false }
-        let code = text.dropFirst(start.count)
-        return code.contains(":") || code.allSatisfy { $0.isUppercase || $0.isNumber || $0 == "_" }
-    }
-
     private mutating func begin(_ next: State) {
         state = next
         body = []
@@ -134,19 +132,17 @@ struct KeyParser {
 
     // Nothing followed, so a held ESC was the key itself.
     mutating func flush() -> [Key] {
-        switch state {
-        case .escape where !negotiating:
+        if state == .escape && !negotiating {
             state = .orphan
             return [.escape]
-        case .underscore, .sequence:
-            stalls += 1
-            if stalls >= 80 {   // About two seconds.
-                if state == .underscore { state = .orphanUnderscore } else { begin(.ground) }
-            }
-            return []
-        default:
-            return []
         }
+        guard waiting else { return [] }
+        stalls += 1
+        if stalls >= Self.patience {
+            stalls = 0
+            stuck = true
+        }
+        return []
     }
 
     private static func key(_ body: String) -> Key? {

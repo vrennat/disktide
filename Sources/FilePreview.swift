@@ -257,17 +257,55 @@ enum FilePreview {
     // were checked, never the name in the scanned folder.
     private static func thumbnail(_ file: OpenFile, named suffix: String, side: Int) async -> PreviewPicture? {
         guard file.info.st_size <= peekLimit, let data = file.read(limit: Int(peekLimit)) else { return nil }
-        let manager = FileManager.default
-        let folder = manager.temporaryDirectory.appendingPathComponent("DiskTide-thumbnail-\(UUID())", isDirectory: true)
-        guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: false,
-                                            attributes: [.posixPermissions: 0o700])) != nil else { return nil }
-        defer { try? manager.removeItem(at: folder) }
-        let copy = folder.appendingPathComponent("file").appendingPathExtension(suffix)
-        guard (try? data.write(to: copy)) != nil, !Task.isCancelled else { return nil }
+        guard let copy = copies.add(data, named: suffix) else { return nil }
+        defer { copies.remove(copy) }
+        guard !Task.isCancelled else { return nil }
         let request = QLThumbnailGenerator.Request(fileAt: copy, size: CGSize(width: side, height: side),
                                                    scale: 1, representationTypes: .thumbnail)
         let found = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
         return found.map { PreviewPicture(image: $0.cgImage) }
+    }
+
+    static let copies = Copies()
+    static func removeCopies() { copies.close() }
+
+    // The private copies in use, so that quitting can remove them too.
+    final class Copies: @unchecked Sendable {
+        private let lock = NSLock()
+        private var folders = Set<URL>()
+        private var closed = false
+
+        func add(_ data: Data, named suffix: String) -> URL? {
+            lock.withLock {
+                guard !closed else { return nil }
+                let manager = FileManager.default
+                let folder = manager.temporaryDirectory
+                    .appendingPathComponent("DiskTide-thumbnail-\(UUID())", isDirectory: true)
+                guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+                let copy = folder.appendingPathComponent("file").appendingPathExtension(suffix)
+                folders.insert(folder)
+                guard (try? data.write(to: copy)) != nil else {
+                    try? manager.removeItem(at: folder)
+                    return nil
+                }
+                return copy
+            }
+        }
+        func remove(_ copy: URL) {
+            lock.withLock {
+                let folder = copy.deletingLastPathComponent()
+                try? FileManager.default.removeItem(at: folder)
+                folders.remove(folder)
+            }
+        }
+        func close() {
+            lock.withLock {
+                closed = true
+                for folder in folders { try? FileManager.default.removeItem(at: folder) }
+                folders = []
+            }
+        }
     }
 
     static func bitmap(width: Int, height: Int) -> CGContext? {
